@@ -584,13 +584,13 @@ static int address_from_bytes(jdlo_ctx* c, int index, struct sockaddr_storage* a
                               socklen_t* address_len) {
   uint32_t len = jdl_arg_bytes_len(c, index);
   const uint8_t* raw = jdl_arg_bytes_data(c, index);
-  if(len < sizeof(sa_family_t)) return 0;
+  if(len < sizeof address->ss_family) return 0;
   memset(address, 0, sizeof *address);
   memcpy(address, raw, len <= sizeof *address ? len : sizeof *address);
   socklen_t expected = address->ss_family == AF_INET    ? (socklen_t)sizeof(struct sockaddr_in)
                        : address->ss_family == AF_INET6 ? (socklen_t)sizeof(struct sockaddr_in6)
                                                         : 0;
-  if(!expected || len != expected) return 0;
+  if(!expected || len != (uint32_t)expected) return 0;
   *address_len = expected;
   return 1;
 }
@@ -726,7 +726,7 @@ void vm_net_peer_address(jdlo_ctx* c) {
     jdl_return_bytes_copy(c, NULL, 0);
     return;
   }
-  jdl_return_bytes_copy(c, (const uint8_t*)&k->peer, k->peer_len);
+  jdl_return_bytes_copy(c, (const uint8_t*)&k->peer, (uint32_t)k->peer_len);
 }
 
 void vm_net_address_host(jdlo_ctx* c) {
