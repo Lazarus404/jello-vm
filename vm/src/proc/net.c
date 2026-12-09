@@ -397,7 +397,13 @@ static void bound(jdlo_ctx* c, int type) {
       err = errno;
       continue;
     }
-    jello_sock_reuse_port(fd);
+    jello_sock_reuse_addr(fd, type);
+    if(jdl_arg_bool(c, 2) && jello_sock_reuse_port(fd) < 0) {
+      err = errno;
+      close_fd(c->vm, fd);
+      fd = -1;
+      continue;
+    }
     if(jello_bind(fd, a->ai_addr, (socklen_t)a->ai_addrlen) < 0 ||
        (type == SOCK_STREAM && jello_listen(fd, 1024) < 0)) {
       err = errno;
@@ -425,6 +431,7 @@ void vm_net_tcp_accept(jdlo_ctx* c) {
   uint64_t deadline = proc_deadline(jdl_arg_i32(c, 1));
   while(fd >= 0) {
     struct sockaddr_storage peer;
+    memset(&peer, 0, sizeof peer);
     socklen_t peer_len = sizeof peer;
     int nfd = jello_accept(fd, (struct sockaddr*)&peer, &peer_len);
     if(nfd >= 0) {
@@ -510,6 +517,7 @@ static void receive(jdlo_ctx* c, int from) {
       continue;
     }
     struct sockaddr_storage peer;
+    memset(&peer, 0, sizeof peer);
     socklen_t peer_len = sizeof peer;
     ssize_t n = from ? jello_recvfrom(fd, buf, (size_t)max, (struct sockaddr*)&peer, &peer_len)
                      : jello_recv(fd, buf, (size_t)max);
@@ -571,6 +579,40 @@ void vm_net_send_to(jdlo_ctx* c) {
   if(!c->failed) jdl_return_bool(c, sent);
 }
 
+/** Copies an Address's raw bytes into aligned storage; 0 when they are no IPv4 or IPv6 address. */
+static int address_from_bytes(jdlo_ctx* c, int index, struct sockaddr_storage* address,
+                              socklen_t* address_len) {
+  uint32_t len = jdl_arg_bytes_len(c, index);
+  const uint8_t* raw = jdl_arg_bytes_data(c, index);
+  if(len < sizeof(sa_family_t)) return 0;
+  memset(address, 0, sizeof *address);
+  memcpy(address, raw, len <= sizeof *address ? len : sizeof *address);
+  socklen_t expected = address->ss_family == AF_INET    ? (socklen_t)sizeof(struct sockaddr_in)
+                       : address->ss_family == AF_INET6 ? (socklen_t)sizeof(struct sockaddr_in6)
+                                                        : 0;
+  if(!expected || len != expected) return 0;
+  *address_len = expected;
+  return 1;
+}
+
+void vm_net_send_to_address(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  struct sockaddr_storage address;
+  socklen_t address_len = 0;
+  int sent = 0;
+  if(fd >= 0 && !address_from_bytes(c, 2, &address, &address_len)) {
+    failed(c, EINVAL);
+  } else if(fd >= 0) {
+    const uint8_t* data = jdl_arg_bytes_data(c, 1);
+    uint32_t len = jdl_arg_bytes_len(c, 1);
+    while(!(sent = jello_sendto(fd, data, len, (struct sockaddr*)&address, address_len) >= 0) &&
+          retry(c, fd, PROC_FD_WRITE, 0)) {}
+  }
+  if(!c->failed) jdl_return_bool(c, sent);
+}
+
 void vm_net_close(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
@@ -606,7 +648,8 @@ void vm_net_tls_start(jdlo_ctx* c) {
     k->tls = tls->open(config, fd, jdl_arg_bytes_data(c, 2), jdl_arg_bytes_len(c, 2), &err);
     if(!k->tls) failed(c, err);
     int r = NET_TLS_FAILED;
-    while(k->tls && (r = tls->handshake(k->tls)) != 0 && tls_retry(c, k, fd, r, 0, 0)) {}
+    uint64_t deadline = proc_deadline(jdl_arg_i32(c, 3));
+    while(k->tls && (r = tls->handshake(k->tls)) != 0 && tls_retry(c, k, fd, r, deadline, 0)) {}
     done = k->tls && r == 0;
     if(!done && owner_of(k) == p) {
       pthread_mutex_lock(&net_lock);
@@ -622,6 +665,16 @@ static int32_t port_of(const struct sockaddr_storage* a) {
   return -1;
 }
 
+static void return_host(jdlo_ctx* c, const struct sockaddr_storage* address,
+                        socklen_t address_len) {
+  char host[NI_MAXHOST];
+  if(!address_len || getnameinfo((const struct sockaddr*)address, address_len, host, sizeof host,
+                                 NULL, 0, NI_NUMERICHOST)) {
+    host[0] = '\0';
+  }
+  jdl_return_bytes_copy(c, (const uint8_t*)host, (uint32_t)strlen(host));
+}
+
 void vm_net_local_port(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
@@ -634,18 +687,27 @@ void vm_net_local_port(jdlo_ctx* c) {
   jdl_return_i32(c, fd >= 0 ? port_of(&a) : -1);
 }
 
+void vm_net_local_host(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  if(!k) return;
+  struct sockaddr_storage address;
+  socklen_t address_len = sizeof address;
+  memset(&address, 0, sizeof address);
+  if(fd >= 0 && jello_getsockname(fd, (struct sockaddr*)&address, &address_len) < 0) {
+    failed(c, errno);
+    address_len = 0;
+  }
+  return_host(c, &address, fd >= 0 ? address_len : 0);
+}
+
 void vm_net_peer_host(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
   int fd = arg_fd(c, &p, &k);
   if(!k) return;
-  char host[NI_MAXHOST];
-  if(fd < 0 || !k->peer_len ||
-     getnameinfo((const struct sockaddr*)&k->peer, k->peer_len, host, sizeof host, NULL, 0,
-                 NI_NUMERICHOST)) {
-    host[0] = '\0';
-  }
-  jdl_return_bytes_copy(c, (const uint8_t*)host, (uint32_t)strlen(host));
+  return_host(c, &k->peer, fd >= 0 ? k->peer_len : 0);
 }
 
 void vm_net_peer_port(jdlo_ctx* c) {
@@ -653,6 +715,40 @@ void vm_net_peer_port(jdlo_ctx* c) {
   proc_socket* k;
   int fd = arg_fd(c, &p, &k);
   if(k) jdl_return_i32(c, fd >= 0 && k->peer_len ? port_of(&k->peer) : -1);
+}
+
+void vm_net_peer_address(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  if(!k) return;
+  if(fd < 0 || !k->peer_len) {
+    jdl_return_bytes_copy(c, NULL, 0);
+    return;
+  }
+  jdl_return_bytes_copy(c, (const uint8_t*)&k->peer, k->peer_len);
+}
+
+void vm_net_address_host(jdlo_ctx* c) {
+  struct sockaddr_storage address;
+  socklen_t address_len = 0;
+  if(!address_from_bytes(c, 0, &address, &address_len)) {
+    failed(c, EINVAL);
+    jdl_return_bytes_copy(c, NULL, 0);
+    return;
+  }
+  return_host(c, &address, address_len);
+}
+
+void vm_net_address_port(jdlo_ctx* c) {
+  struct sockaddr_storage address;
+  socklen_t address_len = 0;
+  if(!address_from_bytes(c, 0, &address, &address_len)) {
+    failed(c, EINVAL);
+    jdl_return_i32(c, -1);
+    return;
+  }
+  jdl_return_i32(c, port_of(&address));
 }
 
 void vm_net_error(jdlo_ctx* c) { jdl_return_i32(c, c->vm->net_error); }

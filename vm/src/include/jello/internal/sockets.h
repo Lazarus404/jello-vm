@@ -118,12 +118,36 @@ static inline int jello_sock_nonblocking(int fd) {
 #endif
 }
 
-static inline void jello_sock_reuse_port(int fd) {
+/**
+ * Readies @p fd, of socket @p type, for an exclusive bind: a listener may rebind past TIME_WAIT,
+ * but no two sockets share an address. Linux would let two UDP sockets with SO_REUSEADDR share
+ * one, so a datagram socket does without it.
+ */
+static inline void jello_sock_reuse_addr(int fd, int type) {
   int one = 1;
 #ifdef _WIN32
+  (void)type;
   setsockopt(JELLO_SOCKET(fd), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&one, sizeof one);
 #else
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  if(type == SOCK_STREAM) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#endif
+}
+
+/** Lets @p fd share its address with other SO_REUSEPORT sockets; 0, or -1 with errno set. */
+static inline int jello_sock_reuse_port(int fd) {
+#ifdef SO_REUSEPORT
+  int one = 1;
+#ifdef _WIN32
+  return setsockopt(JELLO_SOCKET(fd), SOL_SOCKET, SO_REUSEPORT, (const char*)&one, sizeof one) == 0
+             ? 0
+             : jello_sock_failed();
+#else
+  return setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+#endif
+#else
+  (void)fd;
+  errno = EOPNOTSUPP;
+  return -1;
 #endif
 }
 
