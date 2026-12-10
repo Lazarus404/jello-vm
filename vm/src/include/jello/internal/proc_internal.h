@@ -324,6 +324,8 @@ void proc_socket_moved(void* payload, const struct jello_vm* vm);
 void proc_sockets_end(jello_process* p);
 void vm_net_tcp_listen(struct jdlo_ctx* c);
 void vm_net_udp_bind(struct jdlo_ctx* c);
+void vm_net_udp_connect(struct jdlo_ctx* c);
+void vm_net_send(struct jdlo_ctx* c);
 void vm_net_tcp_accept(struct jdlo_ctx* c);
 void vm_net_tcp_connect(struct jdlo_ctx* c);
 void vm_net_read(struct jdlo_ctx* c);

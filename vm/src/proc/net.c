@@ -424,6 +424,57 @@ void vm_net_tcp_listen(jdlo_ctx* c) { bound(c, SOCK_STREAM); }
 
 void vm_net_udp_bind(jdlo_ctx* c) { bound(c, SOCK_DGRAM); }
 
+/* Opens a datagram socket at optional local arguments 2 and 3, then connects it to arguments 0
+ * and 1. Connecting filters received datagrams to that peer and lets net_write send without an
+ * address lookup. */
+void vm_net_udp_connect(jdlo_ctx* c) {
+  failed(c, 0);
+  jello_process* p = proc_self_or_fail(c);
+  net_addrs peer;
+  net_addrs local;
+  if(!p) return;
+  if(!resolve(c, 0, 1, SOCK_DGRAM, 0, &peer)) {
+    jdl_return_null(c);
+    return;
+  }
+  if(!resolve(c, 2, 3, SOCK_DGRAM, 1, &local)) {
+    addrs_free(&peer);
+    jdl_return_null(c);
+    return;
+  }
+  int fd = -1;
+  int err = EADDRNOTAVAIL;
+  struct addrinfo* chosen = NULL;
+  for(struct addrinfo* remote = peer.list; remote && fd < 0; remote = remote->ai_next) {
+    for(struct addrinfo* at = local.list; at && fd < 0; at = at->ai_next) {
+      if(remote->ai_family != at->ai_family) continue;
+      fd = open_fd(c->vm, remote->ai_family, SOCK_DGRAM);
+      if(fd < 0) {
+        err = errno;
+        continue;
+      }
+      jello_sock_reuse_addr(fd, SOCK_DGRAM);
+      if((jdl_arg_bool(c, 4) && jello_sock_reuse_port(fd) < 0) ||
+         jello_bind(fd, at->ai_addr, (socklen_t)at->ai_addrlen) < 0 ||
+         jello_connect(fd, remote->ai_addr, (socklen_t)remote->ai_addrlen) < 0) {
+        err = errno;
+        close_fd(c->vm, fd);
+        fd = -1;
+        continue;
+      }
+      chosen = remote;
+    }
+  }
+  if(fd >= 0) {
+    return_socket(c, p, fd, chosen->ai_addr, (socklen_t)chosen->ai_addrlen);
+  } else {
+    failed(c, err);
+    jdl_return_null(c);
+  }
+  addrs_free(&local);
+  addrs_free(&peer);
+}
+
 void vm_net_tcp_accept(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
@@ -560,6 +611,20 @@ void vm_net_write(jdlo_ctx* c) {
     if(!retry(c, fd, PROC_FD_WRITE, 0)) break;
   }
   if(!c->failed) jdl_return_bool(c, fd >= 0 && done == len);
+}
+
+/** Sends argument 1 as one datagram to a connected socket's peer; an empty datagram is one too. */
+void vm_net_send(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  int sent = 0;
+  if(fd >= 0) {
+    const uint8_t* data = jdl_arg_bytes_data(c, 1);
+    uint32_t len = jdl_arg_bytes_len(c, 1);
+    while(!(sent = jello_send(fd, data, len) >= 0) && retry(c, fd, PROC_FD_WRITE, 0)) {}
+  }
+  if(!c->failed) jdl_return_bool(c, sent);
 }
 
 void vm_net_send_to(jdlo_ctx* c) {
