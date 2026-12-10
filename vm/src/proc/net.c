@@ -23,7 +23,16 @@
  * A stream secured with net_tls_start carries its data through its TLS session from then on:
  * net_read and net_write go through it, and closing it tells the other end first. Sessions are
  * tls.jdll's (jello/internal/tls.h), which the calling module has loaded to make a
- * configuration. */
+ * configuration.
+ *
+ * A connected UDP socket secured the same way runs DTLS: net_send sends one record and a
+ * receive returns one, and the process parks no longer than the session's retransmission timer,
+ * then runs the handshake again so that it resends its flight. net_dtls_accept answers
+ * ClientHellos on a listener with HelloVerifyRequest cookies, keeping nothing for them; for a
+ * hello returning a valid cookie, it opens a socket bound to the listener's address and connected
+ * to its sender, whose session reads that hello first and finishes its handshake on the socket's
+ * first receive or send. The listener must be bound shared, so that the two can share an
+ * address. */
 
 #include <jello/internal/jdll_internal.h>
 #include <jello/internal/proc_internal.h>
@@ -43,6 +52,8 @@ enum {
 };
 
 #define NET_READ_MAX (1u << 20)
+#define NET_DATAGRAM_MAX (1u << 16) /**< Room for any datagram, and any DTLS record's data. */
+#define NET_HELLOS 16u              /**< The ClientHellos a DTLS listener remembers accepting. */
 
 typedef struct proc_socket {
   jdl_refs refs;
@@ -54,6 +65,11 @@ typedef struct proc_socket {
   socklen_t peer_len;
   net_tls* tls; /**< A secured stream's TLS session, else NULL; its owner's to change. */
   const net_tls_ops* tls_ops; /**< The table of the TLS library that made `tls`. */
+  int datagram;               /**< Whether `tls` is DTLS's, whose reads are whole records. */
+  /** A DTLS listener's last NET_HELLOS accepted ClientHellos, by their random bytes, so that one
+   * resent before its socket opened opens no second; NULL before its first. */
+  uint64_t* hellos;
+  uint32_t hellos_next;
 } proc_socket;
 
 struct proc_socket_list {
@@ -122,6 +138,7 @@ static void free_socket(void* payload) {
   if(k->tls) k->tls_ops->close(k->tls, 0);
   if(k->fd >= 0) jello_sock_close(k->fd);
   if(owner) proc_release(owner);
+  free(k->hellos);
   free(k);
 }
 
@@ -266,13 +283,14 @@ static void close_fd(jello_vm* vm, int fd) {
   jello_sock_close(fd);
 }
 
-static void return_socket(jdlo_ctx* c, jello_process* p, int fd, const struct sockaddr* peer,
-                          socklen_t peer_len) {
+/** A socket for FD, to PEER when it has one, or NULL with FD closed. */
+static proc_socket* new_socket(jdlo_ctx* c, int fd, const struct sockaddr* peer,
+                               socklen_t peer_len) {
   proc_socket* k = (proc_socket*)calloc(1, sizeof(proc_socket));
   if(!k) {
     close_fd(c->vm, fd);
     jdl_fail(c, "out of memory");
-    return;
+    return NULL;
   }
   k->refs = 1;
   k->fd = fd;
@@ -280,10 +298,21 @@ static void return_socket(jdlo_ctx* c, jello_process* p, int fd, const struct so
     memcpy(&k->peer, peer, (size_t)peer_len);
     k->peer_len = peer_len;
   }
+  return k;
+}
+
+/** Gives K to P and returns its handle. */
+static void return_new(jdlo_ctx* c, jello_process* p, proc_socket* k) {
   pthread_mutex_lock(&net_lock);
   adopt(k, p);
   pthread_mutex_unlock(&net_lock);
   jdl_return_handle(c, &proc_socket_class, k, (uint32_t)sizeof(proc_socket));
+}
+
+static void return_socket(jdlo_ctx* c, jello_process* p, int fd, const struct sockaddr* peer,
+                          socklen_t peer_len) {
+  proc_socket* k = new_socket(c, fd, peer, peer_len);
+  if(k) return_new(c, p, k);
 }
 
 static int await(jdlo_ctx* c, int fd, uint32_t events, uint64_t deadline) {
@@ -303,11 +332,25 @@ static int retry(jdlo_ctx* c, int fd, uint32_t events, uint64_t deadline) {
   return 0;
 }
 
-/* `also` adds PROC_FD_MESSAGE to the wait, or nothing. */
+/* `also` adds PROC_FD_MESSAGE to the wait, or nothing. The wait ends by DTLS's retransmission
+ * timer too, when sooner than DEADLINE, and then goes on, so that the session runs again and
+ * resends its flight. */
 static int tls_retry(jdlo_ctx* c, const proc_socket* k, int fd, int r, uint64_t deadline,
                      uint32_t also) {
-  if(r == NET_TLS_WANT_READ) return await(c, fd, PROC_FD_READ | also, deadline);
-  if(r == NET_TLS_WANT_WRITE) return await(c, fd, PROC_FD_WRITE | also, deadline);
+  uint64_t timer = k->tls_ops->deadline(k->tls);
+  uint64_t until = !deadline ? timer : !timer ? deadline : timer < deadline ? timer : deadline;
+  uint32_t events = r == NET_TLS_WANT_READ    ? PROC_FD_READ
+                    : r == NET_TLS_WANT_WRITE ? PROC_FD_WRITE
+                                              : 0;
+  if(events) {
+    if(await(c, fd, events | also, until)) return 1;
+    uint64_t now = proc_now();
+    if(c->vm->net_error == NET_TIMEOUT && timer && now >= timer && (!deadline || now < deadline)) {
+      failed(c, 0);
+      return 1;
+    }
+    return 0;
+  }
   failed(c, k->tls_ops->error(k->tls));
   return 0;
 }
@@ -425,7 +468,7 @@ void vm_net_tcp_listen(jdlo_ctx* c) { bound(c, SOCK_STREAM); }
 void vm_net_udp_bind(jdlo_ctx* c) { bound(c, SOCK_DGRAM); }
 
 /* Opens a datagram socket at optional local arguments 2 and 3, then connects it to arguments 0
- * and 1. Connecting filters received datagrams to that peer and lets net_write send without an
+ * and 1. Connecting filters received datagrams to that peer and lets net_send send without an
  * address lookup. */
 void vm_net_udp_connect(jdlo_ctx* c) {
   failed(c, 0);
@@ -552,16 +595,19 @@ static void receive(jdlo_ctx* c, int from) {
   }
   if((uint32_t)max > NET_READ_MAX) max = (int32_t)NET_READ_MAX;
   uint64_t deadline = proc_deadline(jdl_arg_i32(c, 2));
+  /* A DTLS read takes a whole record, as a datagram socket's does, and keeps MAX bytes of it. */
+  uint32_t room = fd >= 0 && k->datagram && (uint32_t)max < NET_DATAGRAM_MAX ? NET_DATAGRAM_MAX
+                                                                             : (uint32_t)max;
   while(fd >= 0) {
-    uint8_t* buf = read_buffer((uint32_t)max);
+    uint8_t* buf = read_buffer(room);
     if(!buf) {
       jdl_fail(c, "out of memory");
       return;
     }
     if(k->tls) {
-      int r = k->tls_ops->read(k->tls, buf, (uint32_t)max);
+      int r = k->tls_ops->read(k->tls, buf, room);
       if(r >= 0) {
-        jdl_return_bytes_copy(c, buf, (uint32_t)r);
+        jdl_return_bytes_copy(c, buf, r < max ? (uint32_t)r : (uint32_t)max);
         return;
       }
       if(!tls_retry(c, k, fd, r, deadline, also)) break;
@@ -613,15 +659,23 @@ void vm_net_write(jdlo_ctx* c) {
   if(!c->failed) jdl_return_bool(c, fd >= 0 && done == len);
 }
 
-/** Sends argument 1 as one datagram to a connected socket's peer; an empty datagram is one too. */
+/** Sends argument 1 as one datagram to a connected socket's peer; an empty datagram is one too.
+ * A DTLS socket sends it as one record, which must not be empty, since an empty one reads as
+ * the end. */
 void vm_net_send(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
   int fd = arg_fd(c, &p, &k);
   int sent = 0;
-  if(fd >= 0) {
-    const uint8_t* data = jdl_arg_bytes_data(c, 1);
-    uint32_t len = jdl_arg_bytes_len(c, 1);
+  const uint8_t* data = fd >= 0 ? jdl_arg_bytes_data(c, 1) : NULL;
+  uint32_t len = fd >= 0 ? jdl_arg_bytes_len(c, 1) : 0;
+  if(fd >= 0 && k->tls && !len) {
+    failed(c, EINVAL);
+  } else if(fd >= 0 && k->tls) {
+    int r;
+    while((r = k->tls_ops->write(k->tls, data, len)) < 0 && tls_retry(c, k, fd, r, 0, 0)) {}
+    sent = r >= 0;
+  } else if(fd >= 0) {
     while(!(sent = jello_send(fd, data, len) >= 0) && retry(c, fd, PROC_FD_WRITE, 0)) {}
   }
   if(!c->failed) jdl_return_bool(c, sent);
@@ -633,7 +687,8 @@ void vm_net_send_to(jdlo_ctx* c) {
   int fd = arg_fd(c, &p, &k);
   net_addrs ai;
   int sent = 0;
-  if(fd >= 0 && resolve(c, 2, 3, SOCK_DGRAM, 0, &ai)) {
+  if(fd >= 0 && k->tls) failed(c, EINVAL);
+  else if(fd >= 0 && resolve(c, 2, 3, SOCK_DGRAM, 0, &ai)) {
     const uint8_t* data = jdl_arg_bytes_data(c, 1);
     uint32_t len = jdl_arg_bytes_len(c, 1);
     while(!(sent = jello_sendto(fd, data, len, ai.list->ai_addr, (socklen_t)ai.list->ai_addrlen) >=
@@ -667,7 +722,7 @@ void vm_net_send_to_address(jdlo_ctx* c) {
   struct sockaddr_storage address;
   socklen_t address_len = 0;
   int sent = 0;
-  if(fd >= 0 && !address_from_bytes(c, 2, &address, &address_len)) {
+  if(fd >= 0 && (k->tls || !address_from_bytes(c, 2, &address, &address_len))) {
     failed(c, EINVAL);
   } else if(fd >= 0) {
     const uint8_t* data = jdl_arg_bytes_data(c, 1);
@@ -702,7 +757,8 @@ void vm_net_tls_start(jdlo_ctx* c) {
   }
   if(c->failed) return;
   int type = 0;
-  if(fd >= 0 && (k->tls || jello_sock_option(fd, SO_TYPE, &type) != 0 || type != SOCK_STREAM)) {
+  if(fd >= 0 && (k->tls || jello_sock_option(fd, SO_TYPE, &type) != 0 ||
+                 type != (tls->datagram(config) ? SOCK_DGRAM : SOCK_STREAM))) {
     failed(c, EINVAL);
     fd = -1;
   }
@@ -710,6 +766,7 @@ void vm_net_tls_start(jdlo_ctx* c) {
   if(fd >= 0) {
     int32_t err = 0;
     k->tls_ops = tls;
+    k->datagram = type == SOCK_DGRAM;
     k->tls = tls->open(config, fd, jdl_arg_bytes_data(c, 2), jdl_arg_bytes_len(c, 2), &err);
     if(!k->tls) failed(c, err);
     int r = NET_TLS_FAILED;
@@ -722,6 +779,123 @@ void vm_net_tls_start(jdlo_ctx* c) {
     }
   }
   if(!c->failed) jdl_return_bool(c, done);
+}
+
+/** The client transport ID DTLS binds cookies to: a peer's address and port. */
+static uint32_t transport_id(const struct sockaddr_storage* a, uint8_t id[18]) {
+  if(a->ss_family == AF_INET) {
+    const struct sockaddr_in* v4 = (const struct sockaddr_in*)a;
+    memcpy(id, &v4->sin_addr, 4);
+    memcpy(id + 4, &v4->sin_port, 2);
+    return 6;
+  }
+  const struct sockaddr_in6* v6 = (const struct sockaddr_in6*)a;
+  memcpy(id, &v6->sin6_addr, 16);
+  memcpy(id + 16, &v6->sin6_port, 2);
+  return 18;
+}
+
+/** Whether listener K accepted the ClientHello whose random bytes are at RANDOM already, which
+ * it notes if not. Its client resends it until answered, and a copy may wait behind the first. */
+static int accepted_before(proc_socket* k, const uint8_t* random) {
+  uint64_t key;
+  memcpy(&key, random, sizeof key);
+  if(!k->hellos && !(k->hellos = (uint64_t*)calloc(NET_HELLOS, sizeof key))) return 0;
+  for(uint32_t i = 0; i < NET_HELLOS; i++) {
+    if(k->hellos[i] == key) return 1;
+  }
+  k->hellos[k->hellos_next++ % NET_HELLOS] = key;
+  return 0;
+}
+
+/** A socket bound to listener FD's address, shared, and connected to PEER; -1 with errno set. */
+static int open_peer(jello_vm* vm, int fd, const struct sockaddr_storage* peer,
+                     socklen_t peer_len) {
+  struct sockaddr_storage local;
+  socklen_t local_len = sizeof local;
+  memset(&local, 0, sizeof local);
+  if(jello_getsockname(fd, (struct sockaddr*)&local, &local_len) < 0) return -1;
+  int nfd = open_fd(vm, peer->ss_family, SOCK_DGRAM);
+  if(nfd < 0) return -1;
+  jello_sock_reuse_addr(nfd, SOCK_DGRAM);
+  if(jello_sock_reuse_port(nfd) < 0 || jello_bind(nfd, (struct sockaddr*)&local, local_len) < 0 ||
+     jello_connect(nfd, (const struct sockaddr*)peer, peer_len) < 0) {
+    int err = errno;
+    close_fd(vm, nfd);
+    errno = err;
+    return -1;
+  }
+  return nfd;
+}
+
+/* Waits on listener argument 0, within argument 2's milliseconds, for a ClientHello returning a
+ * valid cookie for DTLS server configuration argument 1, answering others with a
+ * HelloVerifyRequest, and returns a socket for its sender, whose session reads it first. */
+void vm_net_dtls_accept(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  const net_tls_ops* tls = NULL;
+  void* config = NULL;
+  if(fd >= 0) {
+    tls = tls_library(c->m);
+    if(tls) config = proc_arg_handle(c, 1, tls->config_class);
+    else jdl_fail(c, "not a TLS configuration");
+  }
+  if(c->failed) return;
+  uint64_t deadline = proc_deadline(jdl_arg_i32(c, 2));
+  if(fd >= 0 && k->tls) {
+    failed(c, EINVAL);
+    fd = -1;
+  }
+  while(fd >= 0) {
+    uint8_t* buf = read_buffer(NET_DATAGRAM_MAX);
+    if(!buf) {
+      jdl_fail(c, "out of memory");
+      return;
+    }
+    struct sockaddr_storage peer;
+    memset(&peer, 0, sizeof peer);
+    socklen_t peer_len = sizeof peer;
+    ssize_t n = jello_recvfrom(fd, buf, NET_DATAGRAM_MAX, (struct sockaddr*)&peer, &peer_len);
+    if(n < 0) {
+      if(!retry(c, fd, PROC_FD_READ, deadline)) break;
+      continue;
+    }
+    if(peer.ss_family != AF_INET && peer.ss_family != AF_INET6) continue;
+    uint8_t id[18];
+    uint32_t id_len = transport_id(&peer, id);
+    uint8_t reply[256];
+    uint32_t reply_len = 0;
+    int r = tls->hello(config, buf, (uint32_t)n, id, id_len, reply, sizeof reply, &reply_len);
+    if(r < 0) {
+      failed(c, EINVAL);
+      break;
+    }
+    /* A reply that cannot go now is as if lost: the client sends its hello again. */
+    if(!r && reply_len) jello_sendto(fd, reply, reply_len, (struct sockaddr*)&peer, peer_len);
+    if(!r || accepted_before(k, buf + 27)) continue;
+    int nfd = open_peer(c->vm, fd, &peer, peer_len);
+    if(nfd < 0) {
+      failed(c, errno);
+      break;
+    }
+    proc_socket* accepted = new_socket(c, nfd, (struct sockaddr*)&peer, peer_len);
+    if(!accepted) return;
+    int32_t err = 0;
+    accepted->tls = tls->accept(config, nfd, id, id_len, buf, (uint32_t)n, &err);
+    if(!accepted->tls) {
+      failed(c, err);
+      close_fd(c->vm, nfd);
+      free(accepted);
+      break;
+    }
+    accepted->tls_ops = tls;
+    accepted->datagram = 1;
+    return_new(c, p, accepted);
+    return;
+  }
+  if(!c->failed) jdl_return_null(c);
 }
 
 static int32_t port_of(const struct sockaddr_storage* a) {
