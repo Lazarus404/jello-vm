@@ -588,6 +588,7 @@ static const jello_jdll_export VM_EXPORTS[] = {
     {"net_error_text", vm_net_error_text, Y, 1, {I}, 0},
     {"net_tls_start", vm_net_tls_start, B, 4, {D, D, Y, I}, 0},
     {"net_dtls_accept", vm_net_dtls_accept, D, 3, {D, D, I}, 0},
+    {"net_tls_handshake", vm_net_tls_handshake, B, 2, {D, I}, 0},
     {"image_run", vm_image_run, Y, 3, {Y, Y, L}, 0},
 };
 

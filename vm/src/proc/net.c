@@ -744,6 +744,21 @@ void vm_net_close(jdlo_ctx* c) {
   if(k) jdl_return_bool(c, fd >= 0);
 }
 
+/* Runs socket K's handshake until it is done or MS milliseconds pass, -1 for no limit. Closes K
+ * when it fails, as the owner P. */
+static int shake(jdlo_ctx* c, jello_process* p, proc_socket* k, int fd, int32_t ms) {
+  int r = NET_TLS_FAILED;
+  uint64_t deadline = proc_deadline(ms);
+  while(k->tls && (r = k->tls_ops->handshake(k->tls)) != 0 &&
+        tls_retry(c, k, fd, r, deadline, 0)) {}
+  int done = k->tls && r == 0;
+  if(!done && owner_of(k) == p) {
+    pthread_mutex_lock(&net_lock);
+    close_locked(k, p);
+  }
+  return done;
+}
+
 void vm_net_tls_start(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
@@ -769,15 +784,20 @@ void vm_net_tls_start(jdlo_ctx* c) {
     k->datagram = type == SOCK_DGRAM;
     k->tls = tls->open(config, fd, jdl_arg_bytes_data(c, 2), jdl_arg_bytes_len(c, 2), &err);
     if(!k->tls) failed(c, err);
-    int r = NET_TLS_FAILED;
-    uint64_t deadline = proc_deadline(jdl_arg_i32(c, 3));
-    while(k->tls && (r = tls->handshake(k->tls)) != 0 && tls_retry(c, k, fd, r, deadline, 0)) {}
-    done = k->tls && r == 0;
-    if(!done && owner_of(k) == p) {
-      pthread_mutex_lock(&net_lock);
-      close_locked(k, p);
-    }
+    done = shake(c, p, k, fd, jdl_arg_i32(c, 3));
   }
+  if(!c->failed) jdl_return_bool(c, done);
+}
+
+/* Finishes the handshake of secured socket argument 0 within argument 1's milliseconds; true at
+ * once when it is done already. */
+void vm_net_tls_handshake(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  int done = 0;
+  if(fd >= 0 && !k->tls) failed(c, EINVAL);
+  else if(fd >= 0) done = shake(c, p, k, fd, jdl_arg_i32(c, 1));
   if(!c->failed) jdl_return_bool(c, done);
 }
 
@@ -795,17 +815,24 @@ static uint32_t transport_id(const struct sockaddr_storage* a, uint8_t id[18]) {
   return 18;
 }
 
-/** Whether listener K accepted the ClientHello whose random bytes are at RANDOM already, which
- * it notes if not. Its client resends it until answered, and a copy may wait behind the first. */
-static int accepted_before(proc_socket* k, const uint8_t* random) {
+/** Whether listener K accepted the ClientHello whose random bytes are at RANDOM already. Its
+ * client resends it until answered, and a copy may wait behind the first. */
+static int accepted_before(const proc_socket* k, const uint8_t* random) {
   uint64_t key;
   memcpy(&key, random, sizeof key);
-  if(!k->hellos && !(k->hellos = (uint64_t*)calloc(NET_HELLOS, sizeof key))) return 0;
-  for(uint32_t i = 0; i < NET_HELLOS; i++) {
+  uint32_t noted = k->hellos_next < NET_HELLOS ? k->hellos_next : NET_HELLOS;
+  for(uint32_t i = 0; i < noted; i++) {
     if(k->hellos[i] == key) return 1;
   }
-  k->hellos[k->hellos_next++ % NET_HELLOS] = key;
   return 0;
+}
+
+/** Notes in listener K that it accepted the ClientHello whose random bytes are at RANDOM. The
+ * count stops between NET_HELLOS and twice that, so it never wraps back below NET_HELLOS. */
+static void note_accepted(proc_socket* k, const uint8_t* random) {
+  if(!k->hellos && !(k->hellos = (uint64_t*)calloc(NET_HELLOS, sizeof *k->hellos))) return;
+  memcpy(&k->hellos[k->hellos_next % NET_HELLOS], random, sizeof *k->hellos);
+  k->hellos_next = k->hellos_next + 1 < 2 * NET_HELLOS ? k->hellos_next + 1 : NET_HELLOS;
 }
 
 /** A socket bound to listener FD's address, shared, and connected to PEER; -1 with errno set. */
@@ -892,6 +919,7 @@ void vm_net_dtls_accept(jdlo_ctx* c) {
     }
     accepted->tls_ops = tls;
     accepted->datagram = 1;
+    note_accepted(k, buf + 27);
     return_new(c, p, accepted);
     return;
   }

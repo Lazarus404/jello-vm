@@ -345,6 +345,7 @@ void vm_net_error(struct jdlo_ctx* c);
 void vm_net_error_text(struct jdlo_ctx* c);
 void vm_net_tls_start(struct jdlo_ctx* c);
 void vm_net_dtls_accept(struct jdlo_ctx* c);
+void vm_net_tls_handshake(struct jdlo_ctx* c);
 void vm_image_run(struct jdlo_ctx* c);
 int proc_on_main(const struct jello_vm* vm);
 jello_process* proc_self(struct jello_vm* vm);
