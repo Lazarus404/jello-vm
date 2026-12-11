@@ -42,6 +42,7 @@ void std_regexp_find_at(jdlo_ctx* c);
 void std_regexp_capture_named(jdlo_ctx* c);
 void std_regexp_replace(jdlo_ctx* c);
 void std_regexp_escape_literal(jdlo_ctx* c);
+void std_yaml_parse_events(jdlo_ctx* c);
 
 void std_unicode_validate(jdlo_ctx* c);
 void std_unicode_length(jdlo_ctx* c);

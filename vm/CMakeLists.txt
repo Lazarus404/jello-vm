@@ -198,6 +198,7 @@ set(JELLO_STD_SOURCES
   std/object.c
   std/random.c
   std/regexp.c
+  std/yaml.c
   std/text.c
   std/unicode.c)
 if(WIN32)
@@ -236,9 +237,15 @@ target_include_directories(jello_pcre2 PRIVATE third_party/pcre2-10.30/src)
 target_compile_definitions(jello_pcre2 PRIVATE HAVE_CONFIG_H PCRE2_CODE_UNIT_WIDTH=8 PCRE2_STATIC
   SUPPORT_UNICODE HAVE_STDINT_H=1 HAVE_INTTYPES_H=1 HAVE_MEMMOVE=1 HAVE_STRERROR=1)
 set_target_properties(jello_pcre2 PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+add_library(jello_yaml OBJECT third_party/libyaml-0.2.5/src/api.c third_party/libyaml-0.2.5/src/parser.c
+  third_party/libyaml-0.2.5/src/reader.c third_party/libyaml-0.2.5/src/scanner.c)
+target_include_directories(jello_yaml PRIVATE third_party/libyaml-0.2.5/include)
+target_compile_definitions(jello_yaml PRIVATE YAML_VERSION_MAJOR=0 YAML_VERSION_MINOR=2
+  YAML_VERSION_PATCH=5 YAML_VERSION_STRING="0.2.5")
+set_target_properties(jello_yaml PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 jello_jdll(jello_std_jdll std ${JELLO_STD_SOURCES})
-target_include_directories(jello_std_jdll PRIVATE third_party/pcre2-10.30/src)
-target_link_libraries(jello_std_jdll PRIVATE jello_pcre2)
+target_include_directories(jello_std_jdll PRIVATE third_party/pcre2-10.30/src third_party/libyaml-0.2.5/include)
+target_link_libraries(jello_std_jdll PRIVATE jello_pcre2 jello_yaml)
 if(WIN32)
   target_link_libraries(jello_std_jdll PRIVATE pthread bcrypt)
 elseif(NOT APPLE)

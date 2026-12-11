@@ -35,6 +35,7 @@ static const jello_jdll_export STD_EXPORTS[] = {
     {"regexp_capture_named", std_regexp_capture_named, Y, 2, {D, Y}, 0},
     {"regexp_replace", std_regexp_replace, Y, 3, {Y, D, Y}, 0},
     {"regexp_escape_literal", std_regexp_escape_literal, Y, 1, {Y}, 0},
+    {"yaml_parse_events", std_yaml_parse_events, Y, 1, {Y}, 0},
     {"unicode_validate", std_unicode_validate, B, 1, {Y}, 0},
     {"unicode_length", std_unicode_length, I, 1, {Y}, 0},
     {"unicode_get", std_unicode_get, I, 2, {Y, I}, 0},

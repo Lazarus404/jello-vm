@@ -1,0 +1,16 @@
+libyaml 0.2.5 (2020-06-01), vendored for std.jdll's YAML parsing
+================================================================
+
+Source: https://github.com/yaml/libyaml, tag 0.2.5.
+
+Copied unmodified, keeping only what parsing needs:
+
+  License
+  include/yaml.h
+  src/api.c, src/parser.c, src/reader.c, src/scanner.c, src/yaml_private.h
+
+The emitter, dumper, loader and writer are left out: std.core.Yaml only
+parses, from libyaml's event stream. The build (vm/Makefile and
+vm/CMakeLists.txt) defines YAML_VERSION_MAJOR, YAML_VERSION_MINOR,
+YAML_VERSION_PATCH and YAML_VERSION_STRING, which upstream's configure
+would. Every symbol is hidden; std.jdll exports only its manifest.
