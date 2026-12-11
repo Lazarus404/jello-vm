@@ -330,6 +330,8 @@ void vm_net_udp_connect(struct jdlo_ctx* c);
 void vm_net_udp_dont_fragment(struct jdlo_ctx* c);
 void vm_net_udp_hop_limit(struct jdlo_ctx* c);
 void vm_net_udp_traffic_class(struct jdlo_ctx* c);
+void vm_net_udp_report_unreachable(struct jdlo_ctx* c);
+void vm_net_udp_unreachable(struct jdlo_ctx* c);
 void vm_net_send(struct jdlo_ctx* c);
 void vm_net_tcp_accept(struct jdlo_ctx* c);
 void vm_net_tcp_connect(struct jdlo_ctx* c);

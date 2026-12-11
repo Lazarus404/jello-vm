@@ -44,11 +44,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <linux/errqueue.h>
+#endif
+
 enum {
-  NET_TIMEOUT = -1, /**< The call's time ran out. */
-  NET_CLOSED = -2,  /**< The socket is closed, or not the caller's. */
-  NET_MESSAGE = -3, /**< A message reached the caller's inbox first. */
-  NET_GAI = 100000, /**< Added to a getaddrinfo error. */
+  NET_TIMEOUT = -1,     /**< The call's time ran out. */
+  NET_CLOSED = -2,      /**< The socket is closed, or not the caller's. */
+  NET_MESSAGE = -3,     /**< A message reached the caller's inbox first. */
+  NET_UNREACHABLE = -4, /**< A Linux ICMP error reached an unconnected UDP socket. */
+  NET_GAI = 100000,     /**< Added to a getaddrinfo error. */
 };
 
 #define NET_READ_MAX (1u << 20)
@@ -66,6 +71,13 @@ typedef struct proc_socket {
   net_tls* tls; /**< A secured stream's TLS session, else NULL; its owner's to change. */
   const net_tls_ops* tls_ops; /**< The table of the TLS library that made `tls`. */
   int datagram;               /**< Whether `tls` is DTLS's, whose reads are whole records. */
+  int icmp; /**< Whether ICMP errors for its datagrams reach it, through Linux's error queue. */
+  /** The address, ICMP type and code of the last ICMP error taken from that queue and not yet
+   * given out; none while `unreachable_len` is 0. */
+  struct sockaddr_storage unreachable;
+  socklen_t unreachable_len;
+  uint8_t unreachable_type;
+  uint8_t unreachable_code;
   /** A DTLS listener's last NET_HELLOS accepted ClientHellos, by their random bytes, so that one
    * resent before its socket opened opens no second; NULL before its first. */
   uint64_t* hellos;
@@ -378,6 +390,17 @@ static int retry(jdlo_ctx* c, int fd, uint32_t events, uint64_t deadline) {
   return 0;
 }
 
+/* Linux makes each ICMP error reaching a socket that takes them its pending error, which the next
+ * call returns once in place of its own result: so a send failing otherwise than by waiting is
+ * made once more, failing again only for a cause of its own. */
+static int send_retry(jdlo_ctx* c, const proc_socket* k, int fd, int* again) {
+  if(k->icmp && !*again && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+    *again = 1;
+    return 1;
+  }
+  return retry(c, fd, PROC_FD_WRITE, 0);
+}
+
 /* `also` adds PROC_FD_MESSAGE to the wait, or nothing. The wait ends by DTLS's retransmission
  * timer too, when sooner than DEADLINE, and then goes on, so that the session runs again and
  * resends its flight. */
@@ -534,18 +557,18 @@ static void udp_option(jdlo_ctx* c, int fd, int level, int name, int value) {
 }
 
 /* Socket argument 0's address family, or 0 when it is closed or has none. */
-static int udp_family(jdlo_ctx* c, int* fd) {
+static int udp_family(jdlo_ctx* c, int* fd, proc_socket** k) {
   jello_process* p;
-  proc_socket* k;
   struct sockaddr_storage address;
   socklen_t len = sizeof address;
-  *fd = arg_fd(c, &p, &k);
+  *fd = arg_fd(c, &p, k);
   if(*fd < 0 || jello_getsockname(*fd, (struct sockaddr*)&address, &len) < 0) return 0;
   return address.ss_family;
 }
 
 void vm_net_udp_dont_fragment(jdlo_ctx* c) {
-  int fd, family = udp_family(c, &fd), on = jdl_arg_bool(c, 1);
+  proc_socket* k;
+  int fd, family = udp_family(c, &fd, &k), on = jdl_arg_bool(c, 1);
 #if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
   if(family == AF_INET) {
     udp_option(c, fd, IPPROTO_IP, IP_MTU_DISCOVER, on ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT);
@@ -572,14 +595,16 @@ void vm_net_udp_dont_fragment(jdlo_ctx* c) {
 }
 
 void vm_net_udp_hop_limit(jdlo_ctx* c) {
-  int fd, family = udp_family(c, &fd), n = jdl_arg_i32(c, 1);
+  proc_socket* k;
+  int fd, family = udp_family(c, &fd, &k), n = jdl_arg_i32(c, 1);
   if(!family || n < 1 || n > 255) jdl_return_bool(c, 0);
   else if(family == AF_INET6) udp_option(c, fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, n);
   else udp_option(c, fd, IPPROTO_IP, IP_TTL, n);
 }
 
 void vm_net_udp_traffic_class(jdlo_ctx* c) {
-  int fd, family = udp_family(c, &fd), n = jdl_arg_i32(c, 1);
+  proc_socket* k;
+  int fd, family = udp_family(c, &fd, &k), n = jdl_arg_i32(c, 1);
   if(!family || n < 0 || n > 255) jdl_return_bool(c, 0);
 #ifdef IPV6_TCLASS
   else if(family == AF_INET6) udp_option(c, fd, IPPROTO_IPV6, IPV6_TCLASS, n);
@@ -587,6 +612,84 @@ void vm_net_udp_traffic_class(jdlo_ctx* c) {
   else if(family == AF_INET6) jdl_return_bool(c, 0);
 #endif
   else udp_option(c, fd, IPPROTO_IP, IP_TOS, n);
+}
+
+/* Takes the oldest ICMP error from FD's Linux error queue into K's slot; 0 when there is none. */
+static int udp_unreachable(proc_socket* k, int fd) {
+#ifdef __linux__
+  char control[CMSG_SPACE(sizeof(struct sock_extended_err) + sizeof(struct sockaddr_in6))];
+  struct sockaddr_storage to;
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  msg.msg_name = &to;
+  msg.msg_namelen = sizeof to;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof control;
+  if(recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) < 0) return 0;
+  for(struct cmsghdr* m = CMSG_FIRSTHDR(&msg); m; m = CMSG_NXTHDR(&msg, m)) {
+    if((m->cmsg_level != IPPROTO_IP || m->cmsg_type != IP_RECVERR) &&
+       (m->cmsg_level != IPPROTO_IPV6 || m->cmsg_type != IPV6_RECVERR))
+      continue;
+    const struct sock_extended_err* error = (const struct sock_extended_err*)CMSG_DATA(m);
+    if(error->ee_origin != SO_EE_ORIGIN_ICMP && error->ee_origin != SO_EE_ORIGIN_ICMP6) continue;
+    memcpy(&k->unreachable, &to, msg.msg_namelen);
+    k->unreachable_len = msg.msg_namelen;
+    k->unreachable_type = error->ee_type;
+    k->unreachable_code = error->ee_code;
+    return 1;
+  }
+  return 1; /* An entry of another origin, taken all the same. */
+#else
+  (void)k;
+  (void)fd;
+  return 0;
+#endif
+}
+
+/* Lets ICMP errors for the datagrams an unconnected socket sends reach it, or stops them, dropping
+ * any waiting; false where Linux's error queue is missing, and for connected or secured sockets. */
+void vm_net_udp_report_unreachable(jdlo_ctx* c) {
+  proc_socket* k;
+  int fd, family = udp_family(c, &fd, &k), on = jdl_arg_bool(c, 1);
+#ifdef __linux__
+  struct sockaddr_storage peer;
+  socklen_t peer_len = sizeof peer;
+  if(family && !k->tls && getpeername(fd, (struct sockaddr*)&peer, &peer_len) < 0 &&
+     setsockopt(fd, family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                family == AF_INET6 ? IPV6_RECVERR : IP_RECVERR, &on, sizeof on) == 0) {
+    k->icmp = on;
+    if(!on) {
+      while(udp_unreachable(k, fd)) {}
+      k->unreachable_len = 0;
+    }
+    jdl_return_bool(c, 1);
+    return;
+  }
+#else
+  (void)k;
+  (void)fd;
+  (void)family;
+  (void)on;
+#endif
+  jdl_return_bool(c, 0);
+}
+
+void vm_net_udp_unreachable(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  if(fd >= 0 && k->icmp && !k->unreachable_len) udp_unreachable(k, fd);
+  if(fd < 0 || !k->unreachable_len) {
+    jdl_return_bytes_copy(c, NULL, 0);
+    return;
+  }
+  uint8_t data[sizeof k->unreachable + 3];
+  data[0] = (uint8_t)k->unreachable_len;
+  memcpy(data + 1, &k->unreachable, (size_t)k->unreachable_len);
+  data[1 + k->unreachable_len] = k->unreachable_type;
+  data[2 + k->unreachable_len] = k->unreachable_code;
+  k->unreachable_len = 0;
+  jdl_return_bytes_copy(c, data, (uint32_t)(3 + data[0]));
 }
 
 /* Opens a datagram socket at optional local arguments 2 and 3, then connects it to arguments 0
@@ -719,6 +822,7 @@ static void receive(jdlo_ctx* c, int from) {
   }
   if((uint32_t)max > NET_READ_MAX) max = (int32_t)NET_READ_MAX;
   uint64_t deadline = proc_deadline(jdl_arg_i32(c, 2));
+  int again = 0;
   /* A DTLS read takes a whole record, as a datagram socket's does, and keeps MAX bytes of it. */
   uint32_t room = fd >= 0 && k->datagram && (uint32_t)max < NET_DATAGRAM_MAX ? NET_DATAGRAM_MAX
                                                                              : (uint32_t)max;
@@ -749,6 +853,17 @@ static void receive(jdlo_ctx* c, int from) {
       }
       jdl_return_bytes_copy(c, buf, (uint32_t)n);
       return;
+    }
+    /* A pending ICMP error: receiveOr gives it, other receives drop it and go on. Each queued
+     * error fails one call, so one call more is allowed after the queue is empty. */
+    if(k->icmp && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK &&
+       (udp_unreachable(k, fd) || !again++)) {
+      if(also && k->unreachable_len) {
+        failed(c, NET_UNREACHABLE);
+        break;
+      }
+      k->unreachable_len = 0;
+      continue;
     }
     if(!retry(c, fd, PROC_FD_READ | also, deadline)) break;
   }
@@ -815,9 +930,10 @@ void vm_net_send_to(jdlo_ctx* c) {
   else if(fd >= 0 && resolve(c, 2, 3, SOCK_DGRAM, 0, &ai)) {
     const uint8_t* data = jdl_arg_bytes_data(c, 1);
     uint32_t len = jdl_arg_bytes_len(c, 1);
+    int again = 0;
     while(!(sent = jello_sendto(fd, data, len, ai.list->ai_addr, (socklen_t)ai.list->ai_addrlen) >=
                    0) &&
-          retry(c, fd, PROC_FD_WRITE, 0)) {}
+          send_retry(c, k, fd, &again)) {}
     addrs_free(&ai);
   }
   if(!c->failed) jdl_return_bool(c, sent);
@@ -851,8 +967,9 @@ void vm_net_send_to_address(jdlo_ctx* c) {
   } else if(fd >= 0) {
     const uint8_t* data = jdl_arg_bytes_data(c, 1);
     uint32_t len = jdl_arg_bytes_len(c, 1);
+    int again = 0;
     while(!(sent = jello_sendto(fd, data, len, (struct sockaddr*)&address, address_len) >= 0) &&
-          retry(c, fd, PROC_FD_WRITE, 0)) {}
+          send_retry(c, k, fd, &again)) {}
   }
   if(!c->failed) jdl_return_bool(c, sent);
 }
@@ -1151,12 +1268,13 @@ void vm_net_error_text(jdlo_ctx* c) {
   const net_tls_ops* ops = code >= NET_TLS_ERRORS ? tls_library(c->m) : NULL;
   if(ops) ops->error_text(code, tls, sizeof tls);
   else if(code >= NET_TLS_ERRORS) snprintf(tls, sizeof tls, "TLS error %d", NET_TLS_ERRORS - code);
-  const char* text = code == 0                ? "no error"
-                     : code == NET_TIMEOUT    ? "timed out"
-                     : code == NET_CLOSED     ? "socket closed, or another process's"
-                     : code == NET_MESSAGE    ? "a message came first"
-                     : code >= NET_TLS_ERRORS ? tls
-                     : code >= NET_GAI        ? gai_strerror(code - NET_GAI)
-                                              : jello_error_text(code);
+  const char* text = code == 0                 ? "no error"
+                     : code == NET_TIMEOUT     ? "timed out"
+                     : code == NET_CLOSED      ? "socket closed, or another process's"
+                     : code == NET_MESSAGE     ? "a message came first"
+                     : code == NET_UNREACHABLE ? "an ICMP error came first"
+                     : code >= NET_TLS_ERRORS  ? tls
+                     : code >= NET_GAI         ? gai_strerror(code - NET_GAI)
+                                               : jello_error_text(code);
   jdl_return_bytes_copy(c, (const uint8_t*)text, (uint32_t)strlen(text));
 }

@@ -574,6 +574,8 @@ static const jello_jdll_export VM_EXPORTS[] = {
     {"net_udp_dont_fragment", vm_net_udp_dont_fragment, B, 2, {D, B}, 0},
     {"net_udp_hop_limit", vm_net_udp_hop_limit, B, 2, {D, I}, 0},
     {"net_udp_traffic_class", vm_net_udp_traffic_class, B, 2, {D, I}, 0},
+    {"net_udp_report_unreachable", vm_net_udp_report_unreachable, B, 2, {D, B}, 0},
+    {"net_udp_unreachable", vm_net_udp_unreachable, Y, 1, {D}, 0},
     {"net_send", vm_net_send, B, 2, {D, Y}, 0},
     {"net_read", vm_net_read, Y, 4, {D, I, I, I}, 0},
     {"net_write", vm_net_write, B, 2, {D, Y}, 0},
