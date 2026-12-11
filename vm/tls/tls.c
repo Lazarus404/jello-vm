@@ -382,6 +382,8 @@ static int write_data(net_tls* s, const uint8_t* data, uint32_t len) {
 }
 
 static int32_t error(const net_tls* s) { return s->err; }
+
+static int pending(const net_tls* s) { return mbedtls_ssl_check_pending(&s->ssl); }
 static int datagram(const void* config) { return ((const net_tls_config*)config)->datagram; }
 static uint64_t deadline(const net_tls* s) { return s->timer; }
 
@@ -398,9 +400,9 @@ static void error_text(int32_t code, char* out, size_t size) {
 }
 
 JELLO_JDLL_EXPORT const net_tls_ops jello_tls_ops = {
-    NET_TLS_OPS_VERSION, &CONFIG_CLASS, datagram,   open_session,  check_hello,
-    accept_session,      handshake,     read_data,  write_data,    error,
-    deadline,            close_session, error_text,
+    NET_TLS_OPS_VERSION, &CONFIG_CLASS, datagram,   open_session, check_hello, accept_session,
+    handshake,           read_data,     write_data, error,        deadline,    close_session,
+    error_text,          pending,
 };
 
 static void tls_version(jdlo_ctx* c) {

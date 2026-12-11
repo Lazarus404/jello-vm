@@ -530,6 +530,7 @@ static const jello_jdll_export VM_EXPORTS[] = {
     {"proc_poll_open", vm_poll_open, B, 1, {I}, 0},
     {"proc_poll_wait", vm_poll_wait, I, 3, {I, I, I}, 0},
     {"proc_poll_close", vm_poll_close, B, 1, {I}, 0},
+    {"net_wait_any", vm_net_wait_any, I, 2, {D, I}, 0},
     {"proc_clock", vm_clock, L, 0, {0}, 0},
     {"proc_send_after", vm_send_after, D, 2, {I, D}, 0},
     {"proc_timer_cancel", vm_timer_cancel, B, 1, {D}, 0},

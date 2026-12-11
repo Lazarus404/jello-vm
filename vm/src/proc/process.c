@@ -23,6 +23,7 @@
 #include <jello/internal.h>
 #include <jello/internal/platform.h>
 #include <jello/internal/proc_internal.h>
+#include <jello/internal/sockets.h>
 
 #include <errno.h>
 #include <sched.h>
@@ -1247,7 +1248,13 @@ static void poll_signal(proc_sched* s, proc_poll_desc* d, uint32_t found) {
     for(uint32_t i = 0; i < 2; i++)
       if(d->waiters[i] == p) d->waiters[i] = NULL;
     pthread_mutex_lock(&p->mu);
-    p->polled |= (uint8_t)(found & (bit | PROC_FD_CLOSED));
+    if(p->polled) { /* Woken by another descriptor already: keep this edge for its next wait. */
+      pthread_mutex_unlock(&p->mu);
+      d->ready |= (uint8_t)(found & bit);
+      continue;
+    }
+    p->polled = (uint8_t)(found & (bit | PROC_FD_CLOSED));
+    p->polled_fd = d->fd;
     int queue = unpark(p);
     pthread_mutex_unlock(&p->mu);
     if(queue) make_ready(s, p);
@@ -1348,6 +1355,90 @@ jello_trap_code proc_poll_wait(jello_vm* vm, int fd, uint32_t events, uint64_t d
   /* Readiness handed over by the time it is looked at wins over a message. */
   *ready = got ? got : message ? PROC_FD_MESSAGE : 0u;
   return trap;
+}
+
+jello_trap_code proc_poll_wait_any(jello_vm* vm, const int* fds, uint32_t nfds, uint64_t deadline,
+                                   uint32_t* index, uint32_t* ready) {
+  jello_process* p = running(vm);
+  proc_sched* s = p->sched;
+  *index = 0;
+  *ready = 0;
+  for(uint32_t i = 0; i < nfds; i++) {
+    if(!proc_polls_find(s, fds[i])) return JELLO_TRAP_TYPE_MISMATCH;
+    for(uint32_t j = 0; j < i; j++)
+      if(fds[i] == fds[j]) return JELLO_TRAP_TYPE_MISMATCH;
+  }
+
+  pthread_mutex_lock(&p->mu);
+  if(p->inbox_len) {
+    pthread_mutex_unlock(&p->mu);
+    *ready = PROC_FD_MESSAGE;
+    return JELLO_TRAP_NONE;
+  }
+  p->poll_inbox = 1;
+  p->polled = 0;
+  p->polled_fd = -1;
+  pthread_mutex_unlock(&p->mu);
+
+  /* Registers as each descriptor's reader until one is found ready. */
+  jello_trap_code outcome = JELLO_TRAP_NONE;
+  uint32_t registered = 0;
+  for(int won = 0; registered < nfds && !won; registered++) {
+    proc_poll_desc* d = proc_polls_find(s, fds[registered]);
+    pthread_mutex_lock(&d->mu);
+    if(!d->open || d->waiters[0]) {
+      pthread_mutex_unlock(&d->mu);
+      outcome = JELLO_TRAP_TYPE_MISMATCH;
+      break;
+    }
+    /* An edge seen before may have been read already, so the socket itself says; an edge from
+     * here on waits for the lock and finds this process its reader. */
+    d->ready &= (uint8_t)~PROC_FD_READ;
+    uint8_t got = d->always || jello_sock_readable(d->fd) ? PROC_FD_READ : 0;
+    pthread_mutex_lock(&p->mu);
+    won = p->polled != 0;
+    if(!won && got) {
+      p->polled = got;
+      p->polled_fd = d->fd;
+      won = 1;
+    }
+    pthread_mutex_unlock(&p->mu);
+    if(!won) {
+      d->waiters[0] = p;
+      poll_rearm(s, d);
+    }
+    pthread_mutex_unlock(&d->mu);
+  }
+
+  atomic_fetch_add(&s->outside, 1);
+  if(!outcome) outcome = park_until(s, vm, PROC_PARK_POLL, deadline);
+  /* No longer a reader of any, so nothing is handed over once polled is looked at. */
+  for(uint32_t i = 0; i < registered; i++) {
+    proc_poll_desc* d = proc_polls_find(s, fds[i]);
+    pthread_mutex_lock(&d->mu);
+    if(d->waiters[0] == p) {
+      d->waiters[0] = NULL;
+      poll_rearm(s, d);
+    }
+    pthread_mutex_unlock(&d->mu);
+  }
+  atomic_fetch_sub(&s->outside, 1);
+  pthread_mutex_lock(&p->mu);
+  uint32_t got = p->polled;
+  int got_fd = p->polled_fd;
+  int message = p->poll_inbox && p->inbox_len;
+  p->poll_inbox = 0;
+  pthread_mutex_unlock(&p->mu);
+  if(outcome) return outcome;
+  /* Readiness handed over by the time it is looked at wins over a message, as one wait's does. */
+  if(got) {
+    for(uint32_t i = 0; i < nfds; i++)
+      if(fds[i] == got_fd) *index = i;
+    *ready = got;
+  } else if(message) {
+    *ready = PROC_FD_MESSAGE;
+  }
+  return JELLO_TRAP_NONE;
 }
 
 jello_trap_code proc_poll_close(jello_vm* vm, int fd) {

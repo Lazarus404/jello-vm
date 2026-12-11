@@ -29,6 +29,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -102,6 +103,17 @@ static inline int jello_sock_open(int family, int type) {
   return s == INVALID_SOCKET ? jello_sock_failed() : (int)(uint32_t)s;
 #else
   return socket(family, type, 0);
+#endif
+}
+
+/** Whether a read of FD would find data, an end or an error now, without waiting for any. */
+static inline int jello_sock_readable(int fd) {
+#ifdef _WIN32
+  WSAPOLLFD p = {JELLO_SOCKET(fd), POLLRDNORM, 0};
+  return WSAPoll(&p, 1, 0) > 0;
+#else
+  struct pollfd p = {fd, POLLIN, 0};
+  return poll(&p, 1, 0) > 0;
 #endif
 }
 

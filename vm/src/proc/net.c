@@ -252,6 +252,52 @@ static int arg_fd(jdlo_ctx* c, jello_process** p, proc_socket** k) {
   return fd;
 }
 
+void vm_net_wait_any(jdlo_ctx* c) {
+  jello_process* p = proc_self_or_fail(c);
+  jello_value value = jdl_arg_value(c, 0);
+  jello_array* sources = jello_is_ptr(value) ? (jello_array*)jello_as_ptr(value) : NULL;
+  if(!p || !sources || sources->h.kind != JELLO_OBJ_ARRAY) {
+    if(!c->failed) jdl_fail(c, "net_wait_any needs sources");
+    return;
+  }
+  int* fds = sources->length ? (int*)malloc((size_t)sources->length * sizeof *fds) : NULL;
+  if(sources->length && !fds) {
+    jdl_fail(c, "out of memory");
+    return;
+  }
+  for(uint32_t i = 0; i < sources->length; i++) {
+    jello_value source = ((jello_value*)sources->data)[i];
+    jello_enum* e = jello_is_ptr(source) ? (jello_enum*)jello_as_ptr(source) : NULL;
+    if(!e || e->h.kind != JELLO_OBJ_ENUM || e->nfields != 1) {
+      free(fds);
+      jdl_fail(c, "net_wait_any source is not an enum");
+      return;
+    }
+    jello_value handle = e->fields[0];
+    jello_handle* h = jello_is_ptr(handle) ? (jello_handle*)jello_as_ptr(handle) : NULL;
+    proc_socket* k = h && h->h.kind == JELLO_OBJ_HANDLE && h->cls == &proc_socket_class
+                         ? (proc_socket*)h->payload
+                         : NULL;
+    if(!k || owner_of(k) != p || k->fd < 0) {
+      free(fds);
+      jdl_fail(c, "net_wait_any source is closed");
+      return;
+    }
+    if(k->tls && k->tls_ops->pending(k->tls)) { /* Data its session holds needs no wait. */
+      free(fds);
+      jdl_return_i32(c, (int32_t)i);
+      return;
+    }
+    fds[i] = k->fd;
+  }
+  uint32_t index = 0, ready = 0;
+  jello_trap_code trap = proc_poll_wait_any(c->vm, fds, sources->length,
+                                            proc_deadline(jdl_arg_i32(c, 1)), &index, &ready);
+  free(fds);
+  if(trap) proc_trap(c, trap);
+  else jdl_return_i32(c, ready & PROC_FD_MESSAGE ? -1 : ready ? (int32_t)index : -2);
+}
+
 static int watch_fd(jello_vm* vm, int fd, int stream) {
   int watched = 0;
 #ifdef SO_NOSIGPIPE

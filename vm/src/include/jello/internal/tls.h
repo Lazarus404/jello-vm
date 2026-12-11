@@ -25,7 +25,7 @@ enum {
 
 typedef struct net_tls net_tls;
 
-#define NET_TLS_OPS_VERSION 2u
+#define NET_TLS_OPS_VERSION 3u
 
 typedef struct net_tls_ops {
   uint32_t version; /**< NET_TLS_OPS_VERSION. */
@@ -46,6 +46,8 @@ typedef struct net_tls_ops {
   uint64_t (*deadline)(const net_tls* s); /**< When DTLS's timer is due, on proc_now's clock. */
   void (*close)(net_tls* s, int notify);
   void (*error_text)(int32_t code, char* out, size_t size);
+  /** Whether a read would find data the session already holds, with nothing more to read. */
+  int (*pending)(const net_tls* s);
 } net_tls_ops;
 
 #endif

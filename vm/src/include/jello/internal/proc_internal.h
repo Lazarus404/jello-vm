@@ -226,10 +226,11 @@ typedef struct jello_process {
   _Atomic uint8_t stopping; /**< Set under `mu` by proc_stop, to the first reason it was given. */
   _Atomic uint8_t done;     /**< Set, once it has finished, after how it did is recorded. */
   uint8_t closed;
-  uint8_t cleaning; /**< Its own: set while its cleanups run, when a stop waits, a park traps. */
-  uint8_t polled;   /**< What the file descriptor it waits on is ready for, PROC_FD_* bits. */
+  uint8_t cleaning;   /**< Its own: set while its cleanups run, when a stop waits, a park traps. */
+  uint8_t polled;     /**< What the file descriptor it waits on is ready for, PROC_FD_* bits. */
+  int polled_fd;      /**< The descriptor that first ended a multi-descriptor poll wait. */
   uint8_t poll_inbox; /**< Set under `mu` while its poll wait also ends on a message. */
-  uint8_t pinned;   /**< Run only by scheduler 0: the main process, and those spawned on main. */
+  uint8_t pinned;     /**< Run only by scheduler 0: the main process, and those spawned on main. */
   struct proc_socket* sockets; /**< The sockets it owns, closed as it finishes; see net.c. */
   proc_timer deadline;         /**< The deadline of its park, while it has one. */
   proc_timer* sends;           /**< Its armed sending timers. */
@@ -346,6 +347,7 @@ void vm_net_error(struct jdlo_ctx* c);
 void vm_net_error_text(struct jdlo_ctx* c);
 void vm_net_tls_start(struct jdlo_ctx* c);
 void vm_net_dtls_accept(struct jdlo_ctx* c);
+void vm_net_wait_any(struct jdlo_ctx* c);
 void vm_net_tls_handshake(struct jdlo_ctx* c);
 void vm_image_run(struct jdlo_ctx* c);
 int proc_on_main(const struct jello_vm* vm);
@@ -368,6 +370,8 @@ void proc_timer_release(proc_timer* t);
 jello_trap_code proc_poll_open(struct jello_vm* vm, int fd, int* watched);
 jello_trap_code proc_poll_wait(struct jello_vm* vm, int fd, uint32_t events, uint64_t deadline,
                                uint32_t* ready);
+jello_trap_code proc_poll_wait_any(struct jello_vm* vm, const int* fds, uint32_t nfds,
+                                   uint64_t deadline, uint32_t* index, uint32_t* ready);
 jello_trap_code proc_poll_close(struct jello_vm* vm, int fd);
 jello_trap_code proc_call_blocking(struct jello_vm* vm, jdll_export_fn fn, jdlo_ctx* ctx);
 
