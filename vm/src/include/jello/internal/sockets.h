@@ -163,6 +163,41 @@ static inline int jello_sock_reuse_port(int fd) {
 #endif
 }
 
+/** Makes an IPv6 socket take IPv6 only when ON, so an IPv4 socket may share its port, or both
+ * families when not, whatever the platform's default. */
+static inline int jello_sock_v6only(int fd, int on) {
+#ifdef IPV6_V6ONLY
+#ifdef _WIN32
+  return setsockopt(JELLO_SOCKET(fd), IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&on, sizeof on) == 0
+             ? 0
+             : jello_sock_failed();
+#else
+  return setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on);
+#endif
+#else
+  (void)fd;
+  if(!on) return 0;
+  errno = EOPNOTSUPP;
+  return -1;
+#endif
+}
+
+/** Whether IPv6 socket FD takes IPv6 only, as jello_sock_v6only set it. */
+static inline int jello_sock_is_v6only(int fd) {
+  int on = 0;
+#ifdef IPV6_V6ONLY
+  socklen_t len = sizeof on;
+#ifdef _WIN32
+  getsockopt(JELLO_SOCKET(fd), IPPROTO_IPV6, IPV6_V6ONLY, (char*)&on, &len);
+#else
+  getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, &len);
+#endif
+#else
+  (void)fd;
+#endif
+  return on != 0;
+}
+
 static inline void jello_sock_datagram(int fd) {
 #ifdef _WIN32
   BOOL off = FALSE;

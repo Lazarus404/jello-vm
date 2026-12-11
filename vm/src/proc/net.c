@@ -469,6 +469,31 @@ static int resolve(jdlo_ctx* c, int hi, int pi, int type, int passive, net_addrs
   return 1;
 }
 
+/* Whether ADDRESS is an IPv4 address in IPv6 form. */
+static int v4_mapped(const struct sockaddr* address) {
+  return address->sa_family == AF_INET6 &&
+         IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6*)address)->sin6_addr);
+}
+
+/* A socket of TYPE bound to A, taking IPv6 only when V6ONLY, or -1 with *ERR set. */
+static int bind_one(jdlo_ctx* c, const struct addrinfo* a, int type, int v6only, int* err) {
+  int fd = open_fd(c->vm, a->ai_family, type);
+  if(fd < 0) {
+    *err = errno;
+    return -1;
+  }
+  jello_sock_reuse_addr(fd, type);
+  if((a->ai_family == AF_INET6 && jello_sock_v6only(fd, v6only) < 0) ||
+     (jdl_arg_bool(c, 2) && jello_sock_reuse_port(fd) < 0) ||
+     jello_bind(fd, a->ai_addr, (socklen_t)a->ai_addrlen) < 0 ||
+     (type == SOCK_STREAM && jello_listen(fd, 1024) < 0)) {
+    *err = errno;
+    close_fd(c->vm, fd);
+    return -1;
+  }
+  return fd;
+}
+
 static void bound(jdlo_ctx* c, int type) {
   failed(c, 0);
   jello_process* p = proc_self_or_fail(c);
@@ -480,26 +505,11 @@ static void bound(jdlo_ctx* c, int type) {
   }
   int fd = -1;
   int err = EADDRNOTAVAIL;
-  for(struct addrinfo* a = ai.list; a && fd < 0; a = a->ai_next) {
-    fd = open_fd(c->vm, a->ai_family, type);
-    if(fd < 0) {
-      err = errno;
-      continue;
-    }
-    jello_sock_reuse_addr(fd, type);
-    if(jdl_arg_bool(c, 2) && jello_sock_reuse_port(fd) < 0) {
-      err = errno;
-      close_fd(c->vm, fd);
-      fd = -1;
-      continue;
-    }
-    if(jello_bind(fd, a->ai_addr, (socklen_t)a->ai_addrlen) < 0 ||
-       (type == SOCK_STREAM && jello_listen(fd, 1024) < 0)) {
-      err = errno;
-      close_fd(c->vm, fd);
-      fd = -1;
-    }
-  }
+  /* An IPv6 host takes IPv6 only, so an IPv4 socket may share its port; with no host, the first
+   * wildcard keeps the platform's reach, IPv4 included where it is IPv6. */
+  int v6only = jdl_arg_bytes_len(c, 0) != 0;
+  for(struct addrinfo* a = ai.list; a && fd < 0; a = a->ai_next)
+    fd = bind_one(c, a, type, v6only, &err);
   addrs_free(&ai);
   if(fd >= 0) {
     return_socket(c, p, fd, NULL, 0);
@@ -512,6 +522,72 @@ static void bound(jdlo_ctx* c, int type) {
 void vm_net_tcp_listen(jdlo_ctx* c) { bound(c, SOCK_STREAM); }
 
 void vm_net_udp_bind(jdlo_ctx* c) { bound(c, SOCK_DGRAM); }
+
+/* Sets option NAME at LEVEL on socket FD to VALUE, returning whether it took. */
+static void udp_option(jdlo_ctx* c, int fd, int level, int name, int value) {
+#ifdef _WIN32
+  int ok = setsockopt(JELLO_SOCKET(fd), level, name, (const char*)&value, sizeof value) == 0;
+#else
+  int ok = setsockopt(fd, level, name, &value, sizeof value) == 0;
+#endif
+  jdl_return_bool(c, ok);
+}
+
+/* Socket argument 0's address family, or 0 when it is closed or has none. */
+static int udp_family(jdlo_ctx* c, int* fd) {
+  jello_process* p;
+  proc_socket* k;
+  struct sockaddr_storage address;
+  socklen_t len = sizeof address;
+  *fd = arg_fd(c, &p, &k);
+  if(*fd < 0 || jello_getsockname(*fd, (struct sockaddr*)&address, &len) < 0) return 0;
+  return address.ss_family;
+}
+
+void vm_net_udp_dont_fragment(jdlo_ctx* c) {
+  int fd, family = udp_family(c, &fd), on = jdl_arg_bool(c, 1);
+#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
+  if(family == AF_INET) {
+    udp_option(c, fd, IPPROTO_IP, IP_MTU_DISCOVER, on ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT);
+    return;
+  }
+#elif defined(IP_DONTFRAG)
+  if(family == AF_INET) {
+    udp_option(c, fd, IPPROTO_IP, IP_DONTFRAG, on);
+    return;
+  }
+#elif defined(IP_DONTFRAGMENT)
+  if(family == AF_INET) {
+    udp_option(c, fd, IPPROTO_IP, IP_DONTFRAGMENT, on);
+    return;
+  }
+#endif
+#ifdef IPV6_DONTFRAG
+  if(family == AF_INET6) {
+    udp_option(c, fd, IPPROTO_IPV6, IPV6_DONTFRAG, on);
+    return;
+  }
+#endif
+  jdl_return_bool(c, 0);
+}
+
+void vm_net_udp_hop_limit(jdlo_ctx* c) {
+  int fd, family = udp_family(c, &fd), n = jdl_arg_i32(c, 1);
+  if(!family || n < 1 || n > 255) jdl_return_bool(c, 0);
+  else if(family == AF_INET6) udp_option(c, fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, n);
+  else udp_option(c, fd, IPPROTO_IP, IP_TTL, n);
+}
+
+void vm_net_udp_traffic_class(jdlo_ctx* c) {
+  int fd, family = udp_family(c, &fd), n = jdl_arg_i32(c, 1);
+  if(!family || n < 0 || n > 255) jdl_return_bool(c, 0);
+#ifdef IPV6_TCLASS
+  else if(family == AF_INET6) udp_option(c, fd, IPPROTO_IPV6, IPV6_TCLASS, n);
+#else
+  else if(family == AF_INET6) jdl_return_bool(c, 0);
+#endif
+  else udp_option(c, fd, IPPROTO_IP, IP_TOS, n);
+}
 
 /* Opens a datagram socket at optional local arguments 2 and 3, then connects it to arguments 0
  * and 1. Connecting filters received datagrams to that peer and lets net_send send without an
@@ -543,7 +619,9 @@ void vm_net_udp_connect(jdlo_ctx* c) {
         continue;
       }
       jello_sock_reuse_addr(fd, SOCK_DGRAM);
-      if((jdl_arg_bool(c, 4) && jello_sock_reuse_port(fd) < 0) ||
+      if((remote->ai_family == AF_INET6 &&
+          jello_sock_v6only(fd, !v4_mapped(remote->ai_addr)) < 0) ||
+         (jdl_arg_bool(c, 4) && jello_sock_reuse_port(fd) < 0) ||
          jello_bind(fd, at->ai_addr, (socklen_t)at->ai_addrlen) < 0 ||
          jello_connect(fd, remote->ai_addr, (socklen_t)remote->ai_addrlen) < 0) {
         err = errno;
@@ -891,7 +969,8 @@ static int open_peer(jello_vm* vm, int fd, const struct sockaddr_storage* peer,
   int nfd = open_fd(vm, peer->ss_family, SOCK_DGRAM);
   if(nfd < 0) return -1;
   jello_sock_reuse_addr(nfd, SOCK_DGRAM);
-  if(jello_sock_reuse_port(nfd) < 0 || jello_bind(nfd, (struct sockaddr*)&local, local_len) < 0 ||
+  if((peer->ss_family == AF_INET6 && jello_sock_v6only(nfd, jello_sock_is_v6only(fd)) < 0) ||
+     jello_sock_reuse_port(nfd) < 0 || jello_bind(nfd, (struct sockaddr*)&local, local_len) < 0 ||
      jello_connect(nfd, (const struct sockaddr*)peer, peer_len) < 0) {
     int err = errno;
     close_fd(vm, nfd);
