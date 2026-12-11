@@ -177,7 +177,7 @@ static void vm_poll_close(jdlo_ctx* c) {
 
 static void vm_clock(jdlo_ctx* c) {
   jello_process* p = proc_self_or_fail(c);
-  if(p) jdl_return_i32(c, (int32_t)(uint32_t)((proc_now() - p->sched->epoch) / 1000000u));
+  if(p) jdl_return_i64(c, (int64_t)((proc_now() - p->sched->epoch) / 1000000u + p->sched->clock_offset));
 }
 
 static void vm_send_after(jdlo_ctx* c) {
@@ -530,7 +530,7 @@ static const jello_jdll_export VM_EXPORTS[] = {
     {"proc_poll_open", vm_poll_open, B, 1, {I}, 0},
     {"proc_poll_wait", vm_poll_wait, I, 3, {I, I, I}, 0},
     {"proc_poll_close", vm_poll_close, B, 1, {I}, 0},
-    {"proc_clock", vm_clock, I, 0, {0}, 0},
+    {"proc_clock", vm_clock, L, 0, {0}, 0},
     {"proc_send_after", vm_send_after, D, 2, {I, D}, 0},
     {"proc_timer_cancel", vm_timer_cancel, B, 1, {D}, 0},
     {"proc_exited", vm_exited, I, 1, {D}, 0},

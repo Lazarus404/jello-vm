@@ -24,6 +24,7 @@
 #include <jello/internal/platform.h>
 #include <jello/internal/proc_internal.h>
 
+#include <errno.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,15 @@ uint64_t proc_now(void) {
 }
 
 uint64_t proc_deadline(int32_t ms) { return ms < 0 ? 0 : proc_now() + (uint64_t)ms * 1000000u; }
+
+static uint64_t test_clock_offset(void) {
+  const char* value = getenv("JELLO_TEST_PROCESS_CLOCK_OFFSET_MS");
+  if(!value || !*value) return 0;
+  char* end;
+  errno = 0;
+  uint64_t offset = strtoull(value, &end, 10);
+  return errno || *end ? 0 : offset;
+}
 
 static void lock(proc_sched* s) { pthread_mutex_lock(s->lock); }
 static void unlock(proc_sched* s) { pthread_mutex_unlock(s->lock); }
@@ -756,6 +766,7 @@ static proc_sched* sched_new(jello_vm* vm, jello_process* m) {
   s->pool = proc_pool_make(PROC_NATIVE_STACK_BYTES, PROC_FRAME_STACK_BYTES);
   s->main = m;
   s->epoch = proc_now();
+  s->clock_offset = test_clock_offset();
   return s;
 }
 

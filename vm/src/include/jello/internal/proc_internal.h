@@ -265,6 +265,7 @@ struct proc_sched {
   uint32_t timers_cap;
   _Atomic uint64_t next_due; /**< The first timer's due time, or 0 when there is none. */
   uint64_t epoch;            /**< When it started, by proc_now. */
+  uint64_t clock_offset;     /**< Test-only milliseconds added to proc_clock. */
 
   _Alignas(64) _Atomic uint32_t outside;
   _Alignas(64) pthread_mutex_t native_lock;
