@@ -10,6 +10,7 @@
 #include <jello/internal/entropy.h>
 #include <jello/internal/platform.h>
 #include <jello/internal/proc_internal.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 static jello_heap* heap_new(void) {
@@ -279,6 +280,33 @@ const char* jello_trap_code_name(jello_trap_code tc) {
 jello_value jello_vm_last_thrown(const jello_vm* vm) { return vm ? vm->thrown : jello_make_null(); }
 
 const char* jello_vm_last_trap_detail(const jello_vm* vm) { return vm ? vm->trap_detail : ""; }
+
+/** Appends to @p out as snprintf would at @p used, keeping a count past @p cap. */
+#define TRAP_TEXT(...)                                                                             \
+  used +=                                                                                          \
+      (size_t)snprintf(out + (used < cap ? used : cap), used < cap ? cap - used : 0, __VA_ARGS__)
+
+size_t vm_trap_text(const jello_vm* vm, const jello_bc_module* m, int callers, char* out,
+                    size_t cap) {
+  size_t used = 0;
+  const char* file = NULL;
+  uint32_t line = 0, col = 0;
+  const char* name = jello_trap_code_name(vm->trap_code);
+  if(cap) out[0] = '\0';
+  if(jello_bc_source_location(m, vm->trap_func_index, vm->trap_pc, &file, &line, &col))
+    TRAP_TEXT("%s:%u:%u: trap %s", file, line, col, name);
+  else TRAP_TEXT("trap %s in function %u at pc %u", name, vm->trap_func_index, vm->trap_pc);
+  if(vm->trap_detail[0]) TRAP_TEXT(" (%s)", vm->trap_detail);
+  for(uint32_t i = 0; callers && i < vm->trap_trace.len; i++) {
+    uint32_t fi = vm->trap_trace.func_index[i], pc = vm->trap_trace.pc[i];
+    if(jello_bc_source_location(m, fi, pc, &file, &line, &col))
+      TRAP_TEXT("\n  called from %s:%u:%u", file, line, col);
+    else TRAP_TEXT("\n  called from function %u at pc %u", fi, pc);
+    if(vm->trap_trace.repeated[i]) TRAP_TEXT(", repeatedly");
+  }
+  return used < cap ? used : cap ? cap - 1 : 0;
+}
+#undef TRAP_TEXT
 
 void jello_vm_blocking(jello_vm* vm, int is_blocking) {
   if(!vm) abort();

@@ -576,10 +576,23 @@ static void run_cleanups(jello_process* p) {
   p->cleanups = NULL;
 }
 
+/** The text of the VM's last trap and the calls that led there, as Bytes, for a crashed process's
+ * exit value; null when it cannot be made, as when the trap was running out of memory. */
+static jello_value trap_text(jello_vm* vm) {
+  char text[2048];
+  size_t n = vm_trap_text(vm, vm->running_module, 1, text, sizeof text);
+  jello_bytes* b = jello_bytes_new(vm, (uint32_t)n);
+  if(!b) return jello_make_null();
+  memcpy(b->data, text, n);
+  return jello_from_ptr(b);
+}
+
 static void finish(proc_sched* s, jello_process* p, jello_exec_status st) {
   jello_vm* vm = p->vm;
   p->trap = st == JELLO_EXEC_OK ? JELLO_TRAP_NONE : vm->trap_code;
-  p->exit_value = p->trap == JELLO_TRAP_UNCAUGHT_THROW ? vm->thrown : jello_make_null();
+  p->exit_value = p->trap == JELLO_TRAP_UNCAUGHT_THROW                          ? vm->thrown
+                  : p->trap == JELLO_TRAP_NONE || p->trap == JELLO_TRAP_STOPPED ? jello_make_null()
+                                                                                : trap_text(vm);
   if(p->ncleanups) run_cleanups(p);
   if(p->sockets) proc_sockets_end(p);
   vm_parcel_pack(vm, p->exit_value, 1, &p->exit);

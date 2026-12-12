@@ -65,7 +65,8 @@ typedef enum proc_exit {
   PROC_RUNNING = -1,
   PROC_NORMAL = 0,        /**< Its body returned. */
   PROC_STOPPED = 1,       /**< It was stopped. */
-  PROC_CRASHED = 2,       /**< It trapped; exit_value holds what an uncaught throw threw. */
+  PROC_CRASHED = 2,       /**< It trapped; exit_value holds what an uncaught throw threw, or else
+                               the trap's text. */
   PROC_PARENT_EXITED = 3, /**< It was stopped because the process owning it finished. */
 } proc_exit;
 

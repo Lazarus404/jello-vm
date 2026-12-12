@@ -105,6 +105,13 @@ jello_bc_result jello_bc_validate_try_regions(const jello_bc_module* m);
 int jello_bc_source_location(const jello_bc_module* m, uint32_t fi, uint32_t pc, const char** file,
                              uint32_t* line, uint32_t* col);
 
+/** Describes the VM's last trap as a compiler diagnostic does: where it happened, when module
+ * @p m has a line table, its name and its detail; with @p callers, a line for each call that led
+ * there follows, innermost first.
+ * @return the length of the text written, cut to fit @p cap with its terminator */
+size_t vm_trap_text(const jello_vm* vm, const jello_bc_module* m, int callers, char* out,
+                    size_t cap);
+
 #define REG_SLOT_BYTES 8u
 
 typedef struct reg_frame {

@@ -47,18 +47,8 @@ static void give_trap(image_run* r, jello_vm* vm, const jello_bc_module* m) {
     return;
   }
   char why[512];
-  const char* file = NULL;
-  uint32_t line = 0, col = 0;
-  if(jello_bc_source_location(m, jello_vm_last_trap_func_index(vm), jello_vm_last_trap_pc(vm),
-                              &file, &line, &col))
-    snprintf(why, sizeof why, "%s:%u:%u: trap %s", file, line, col, jello_trap_code_name(tc));
-  else
-    snprintf(why, sizeof why, "trap %s in function %u at pc %u", jello_trap_code_name(tc),
-             jello_vm_last_trap_func_index(vm), jello_vm_last_trap_pc(vm));
-  const char* detail = jello_vm_last_trap_detail(vm);
-  size_t used = strlen(why);
-  if(*detail) snprintf(why + used, sizeof why - used, " (%s)", detail);
-  give(r, tc == JELLO_TRAP_FUEL ? IMAGE_RUN_OUT_OF_FUEL : IMAGE_RUN_FAILED, why, strlen(why));
+  size_t n = vm_trap_text(vm, m, 0, why, sizeof why);
+  give(r, tc == JELLO_TRAP_FUEL ? IMAGE_RUN_OUT_OF_FUEL : IMAGE_RUN_FAILED, why, n);
 }
 
 static void* run_main(void* arg) {
