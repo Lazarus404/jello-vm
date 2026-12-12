@@ -65,7 +65,8 @@ typedef enum proc_exit {
   PROC_RUNNING = -1,
   PROC_NORMAL = 0,        /**< Its body returned. */
   PROC_STOPPED = 1,       /**< It was stopped. */
-  PROC_CRASHED = 2,       /**< It trapped; exit_value holds what an uncaught throw threw. */
+  PROC_CRASHED = 2,       /**< It trapped; exit_value holds what an uncaught throw threw, or else
+                               the trap's text. */
   PROC_PARENT_EXITED = 3, /**< It was stopped because the process owning it finished. */
 } proc_exit;
 
@@ -226,6 +227,8 @@ typedef struct jello_process {
   _Atomic uint8_t stopping; /**< Set under `mu` by proc_stop, to the first reason it was given. */
   _Atomic uint8_t done;     /**< Set, once it has finished, after how it did is recorded. */
   uint8_t closed;
+  uint8_t deadlocked; /**< Set under `mu` when a stalled main process waiting on it blames it, so
+                           that its park traps DEADLOCK. */
   uint8_t cleaning;   /**< Its own: set while its cleanups run, when a stop waits, a park traps. */
   uint8_t polled;     /**< What the file descriptor it waits on is ready for, PROC_FD_* bits. */
   int polled_fd;      /**< The descriptor that first ended a multi-descriptor poll wait. */

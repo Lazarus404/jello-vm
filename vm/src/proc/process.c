@@ -484,6 +484,28 @@ static int stalled(const proc_sched* s) {
          !any_ready(s) && !atomic_load(&s->pinned_ready);
 }
 
+/** How far blame follows a chain of joins, which may loop without passing the main process. */
+#define PROC_BLAME_DEPTH 1024u
+
+/** Ends a stall in which the main process waits on another process, joining it or waiting for its
+ * reply: the last process in the chain of joins that wait leads to is parked where nothing can wake
+ * it, so it traps DEADLOCK there, and the main process waits on. Whether one was found; when none
+ * was, as when the main process waits on no process or the chain leads back to it, it traps. */
+static int blame(proc_sched* s) {
+  lock(s);
+  jello_process* p = s->main->joining;
+  for(uint32_t i = 0; p && p != s->main && p->joining && i < PROC_BLAME_DEPTH; i++) p = p->joining;
+  int queue = 0;
+  if(p && p != s->main) {
+    pthread_mutex_lock(&p->mu);
+    if(!p->done && p->parked != PROC_PARK_NATIVE && (queue = unpark(p))) p->deadlocked = 1;
+    pthread_mutex_unlock(&p->mu);
+  }
+  unlock(s);
+  if(queue) make_ready(s, p);
+  return queue;
+}
+
 static jello_trap_code main_wait(proc_sched* s) {
   jello_process* m = s->main;
   proc_worker* w = s->workers;
@@ -513,7 +535,7 @@ static jello_trap_code main_wait(proc_sched* s) {
     }
     atomic_store(&s->main_waiting, 0);
     idle_unlock(s);
-    if(trap != JELLO_TRAP_NONE) return trap;
+    if(trap != JELLO_TRAP_NONE && !blame(s)) return trap;
   }
 }
 
@@ -537,7 +559,12 @@ static jello_trap_code park(proc_sched* s, jello_vm* vm, uint8_t why, int locked
     pthread_mutex_unlock(&p->mu);
   }
   vm_leave_quiescent(vm);
-  return p->stopping ? JELLO_TRAP_STOPPED : trap;
+  if(p->stopping) return JELLO_TRAP_STOPPED;
+  if(p->deadlocked) {
+    p->deadlocked = 0;
+    return JELLO_TRAP_DEADLOCK;
+  }
+  return trap;
 }
 
 static void sibling_unlink(jello_process* p) {
@@ -576,10 +603,23 @@ static void run_cleanups(jello_process* p) {
   p->cleanups = NULL;
 }
 
+/** The text of the VM's last trap and the calls that led there, as Bytes, for a crashed process's
+ * exit value; null when it cannot be made, as when the trap was running out of memory. */
+static jello_value trap_text(jello_vm* vm) {
+  char text[2048];
+  size_t n = vm_trap_text(vm, vm->running_module, 1, text, sizeof text);
+  jello_bytes* b = jello_bytes_new(vm, (uint32_t)n);
+  if(!b) return jello_make_null();
+  memcpy(b->data, text, n);
+  return jello_from_ptr(b);
+}
+
 static void finish(proc_sched* s, jello_process* p, jello_exec_status st) {
   jello_vm* vm = p->vm;
   p->trap = st == JELLO_EXEC_OK ? JELLO_TRAP_NONE : vm->trap_code;
-  p->exit_value = p->trap == JELLO_TRAP_UNCAUGHT_THROW ? vm->thrown : jello_make_null();
+  p->exit_value = p->trap == JELLO_TRAP_UNCAUGHT_THROW                          ? vm->thrown
+                  : p->trap == JELLO_TRAP_NONE || p->trap == JELLO_TRAP_STOPPED ? jello_make_null()
+                                                                                : trap_text(vm);
   if(p->ncleanups) run_cleanups(p);
   if(p->sockets) proc_sockets_end(p);
   vm_parcel_pack(vm, p->exit_value, 1, &p->exit);
@@ -1357,8 +1397,9 @@ jello_trap_code proc_poll_wait(jello_vm* vm, int fd, uint32_t events, uint64_t d
   return trap;
 }
 
-jello_trap_code proc_poll_wait_any(jello_vm* vm, const int* fds, uint32_t nfds, uint64_t deadline,
-                                   uint32_t* index, uint32_t* ready) {
+/** One wait for proc_poll_wait_any, which reports the descriptor the poller hands over as it is. */
+static jello_trap_code wait_any_once(jello_vm* vm, const int* fds, uint32_t nfds, uint64_t deadline,
+                                     uint32_t* index, uint32_t* ready) {
   jello_process* p = running(vm);
   proc_sched* s = p->sched;
   *index = 0;
@@ -1439,6 +1480,24 @@ jello_trap_code proc_poll_wait_any(jello_vm* vm, const int* fds, uint32_t nfds, 
     *ready = PROC_FD_MESSAGE;
   }
   return JELLO_TRAP_NONE;
+}
+
+/** An edge the poller hands over may be one taken already, by a read or by a wait that found the
+ * descriptor ready before the poller passed the edge on, so a descriptor with nothing to read is
+ * not reported, and the wait goes on. */
+jello_trap_code proc_poll_wait_any(jello_vm* vm, const int* fds, uint32_t nfds, uint64_t deadline,
+                                   uint32_t* index, uint32_t* ready) {
+  proc_sched* s = running(vm)->sched;
+  for(;;) {
+    jello_trap_code trap = wait_any_once(vm, fds, nfds, deadline, index, ready);
+    if(trap || *ready != PROC_FD_READ || proc_polls_find(s, fds[*index])->always ||
+       jello_sock_readable(fds[*index]))
+      return trap;
+    if(expired(deadline)) {
+      *ready = 0;
+      return JELLO_TRAP_NONE;
+    }
+  }
 }
 
 jello_trap_code proc_poll_close(jello_vm* vm, int fd) {
