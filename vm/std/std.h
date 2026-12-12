@@ -51,6 +51,8 @@ void std_unicode_compare(jdlo_ctx* c);
 void std_unicode_sub(jdlo_ctx* c);
 void std_unicode_from_codepoint(jdlo_ctx* c);
 void std_unicode_normalize(jdlo_ctx* c);
+void std_unicode_freeform(jdlo_ctx* c);
+void std_unicode_map_spaces(jdlo_ctx* c);
 
 int std_utf8_valid(const uint8_t* s, uint32_t len);
 
