@@ -36,13 +36,13 @@ void __tsan_switch_to_fiber(void* fiber, unsigned flags);
 #define PROC_MAX_NATIVE_THREADS 256u
 
 typedef struct proc_pool {
-  uint32_t native_bytes; /**< The native stack's size; a multiple of 16. */
-  uint32_t frame_bytes;  /**< The frame stack's size; a multiple of 16. */
-  uint32_t guard_bytes;  /**< The inaccessible page below each slab. */
-  uint8_t* free;         /**< Given-back slots, linked through a word at their native top. */
-  uint8_t* fresh;        /**< The current slab's first slot never handed out. */
-  uint8_t* fresh_end;    /**< The current slab's end. */
-  uint8_t** slabs;       /**< Every slab it has mapped, for proc_pool_free. */
+  uint32_t native_bytes; /* The native stack's size; a multiple of 16. */
+  uint32_t frame_bytes;  /* The frame stack's size; a multiple of 16. */
+  uint32_t guard_bytes;  /* The inaccessible page below each slab. */
+  uint8_t* free;         /* Given-back slots, linked through a word at their native top. */
+  uint8_t* fresh;        /* The current slab's first slot never handed out. */
+  uint8_t* fresh_end;    /* The current slab's end. */
+  uint8_t** slabs;       /* Every slab it has mapped, for proc_pool_free. */
   uint32_t nslabs;
 } proc_pool;
 
@@ -63,11 +63,11 @@ typedef struct proc_sched proc_sched;
 
 typedef enum proc_exit {
   PROC_RUNNING = -1,
-  PROC_NORMAL = 0,        /**< Its body returned. */
-  PROC_STOPPED = 1,       /**< It was stopped. */
-  PROC_CRASHED = 2,       /**< It trapped; exit_value holds what an uncaught throw threw, or else
+  PROC_NORMAL = 0,        /* Its body returned. */
+  PROC_STOPPED = 1,       /* It was stopped. */
+  PROC_CRASHED = 2,       /* It trapped; exit_value holds what an uncaught throw threw, or else
                                the trap's text. */
-  PROC_PARENT_EXITED = 3, /**< It was stopped because the process owning it finished. */
+  PROC_PARENT_EXITED = 3, /* It was stopped because the process owning it finished. */
 } proc_exit;
 
 enum {
@@ -83,12 +83,12 @@ enum {
 #define PROC_TIMER_IDLE UINT32_MAX
 
 typedef struct proc_timer {
-  uint64_t due;                 /**< When it fires, in proc_now's nanoseconds. */
-  uint32_t at;                  /**< Its index in the heap, or PROC_TIMER_IDLE. */
-  _Atomic uint32_t refs;        /**< A sending timer's: the heap's while armed, and its handles'. */
-  struct jello_process* target; /**< Who it wakes, or whom it sends to. */
-  vm_parcel msg;                /**< What it sends; empty for a parked process's deadline. */
-  struct proc_timer* prev;      /**< In its target's list of sends, while armed. */
+  uint64_t due;                 /* When it fires, in proc_now's nanoseconds. */
+  uint32_t at;                  /* Its index in the heap, or PROC_TIMER_IDLE. */
+  _Atomic uint32_t refs;        /* A sending timer's: the heap's while armed, and its handles'. */
+  struct jello_process* target; /* Who it wakes, or whom it sends to. */
+  vm_parcel msg;                /* What it sends; empty for a parked process's deadline. */
+  struct proc_timer* prev;      /* In its target's list of sends, while armed. */
   struct proc_timer* next;
 } proc_timer;
 
@@ -101,7 +101,7 @@ typedef struct proc_native_call {
   struct proc_native_call* next;
 } proc_native_call;
 
-/** What a descriptor is ready for. PROC_FD_MESSAGE, asked of proc_poll_wait, also ends the wait
+/* What a descriptor is ready for. PROC_FD_MESSAGE, asked of proc_poll_wait, also ends the wait
  * when a message reaches the waiting process's inbox first, and is then what it reports. */
 enum { PROC_FD_READ = 1u, PROC_FD_WRITE = 2u, PROC_FD_CLOSED = 4u, PROC_FD_MESSAGE = 8u };
 
@@ -152,13 +152,13 @@ static inline int32_t proc_poll_index(int fd) {
 }
 
 typedef struct proc_poll_desc {
-  pthread_mutex_t mu; /**< Guards the rest; taken before any process's `mu`. */
-  uint8_t open;       /**< Set from proc_poll_open until proc_poll_close. */
-  uint8_t always;     /**< Set for a descriptor the poller cannot watch, as it is always ready. */
-  uint8_t ready;      /**< What it became ready for, with no one waiting, since a wait last found
+  pthread_mutex_t mu; /* Guards the rest; taken before any process's `mu`. */
+  uint8_t open;       /* Set from proc_poll_open until proc_poll_close. */
+  uint8_t always;     /* Set for a descriptor the poller cannot watch, as it is always ready. */
+  uint8_t ready;      /* What it became ready for, with no one waiting, since a wait last found
                        * it so. */
-  int fd;             /**< The descriptor it is the record of, while `open`. */
-  struct jello_process* waiters[2]; /**< The process waiting to read, and to write. */
+  int fd;             /* The descriptor it is the record of, while `open`. */
+  struct jello_process* waiters[2]; /* The process waiting to read, and to write. */
 } proc_poll_desc;
 
 proc_poll_desc* proc_polls_find(proc_sched* s, int fd);
@@ -172,125 +172,126 @@ void proc_poll_ready(proc_sched* s, proc_poll_event e);
 
 typedef struct proc_worker {
   _Alignas(PROC_CACHE_LINE) proc_sched* sched;
-  _Atomic uint32_t mu;        /**< A spin lock guarding its run queue: a mutex would sleep in the
+  _Atomic uint32_t mu;        /* A spin lock guarding its run queue: a mutex would sleep in the
                                * kernel under the contention of schedulers taking from it. */
-  struct jello_process* head; /**< Its run queue, first in first out, through `queued`; only
+  struct jello_process* head; /* Its run queue, first in first out, through `queued`; only
                                * scheduler 0's holds the pinned processes, which only it runs. */
   struct jello_process* tail;
-  _Atomic uint32_t len; /**< How many are in its run queue, pinned ones aside. */
+  _Atomic uint32_t len; /* How many are in its run queue, pinned ones aside. */
   _Alignas(PROC_CACHE_LINE) struct jello_process* next;
-  uint32_t streak;    /**< How many it has run in a row from `next` while its run queue waited. */
-  uint64_t run_until; /**< Only scheduler 0's: when the proc_run_for driving it is to return, or 0 while none is. */
-  void* idle_sp;      /**< Its thread's own stack while it runs a process; unused by scheduler 0. */
+  uint32_t streak;    /* How many it has run in a row from `next` while its run queue waited. */
+  uint64_t run_until; /* Only scheduler 0's: when the proc_run_for driving it is to return, or 0
+                         while none is. */
+  void* idle_sp;      /* Its thread's own stack while it runs a process; unused by scheduler 0. */
   struct jello_process* prev;
-  uint8_t left;               /**< A PROC_LEFT_* value, for `prev`. */
-  uint64_t switches;          /**< Its switches from one stack to another, for tests. */
-  pthread_mutex_t park_mu;    /**< Guards `woken`, for waiting on `park_cv`. */
-  pthread_cond_t park_cv;     /**< Where it waits for work, unless it is scheduler 0. */
-  uint8_t woken;              /**< Set by whatever took its bit in `idle_mask`, to end its wait. */
+  uint8_t left;            /* A PROC_LEFT_* value, for `prev`. */
+  uint64_t switches;       /* Its switches from one stack to another, for tests. */
+  pthread_mutex_t park_mu; /* Guards `woken`, for waiting on `park_cv`. */
+  pthread_cond_t park_cv;  /* Where it waits for work, unless it is scheduler 0. */
+  uint8_t woken;           /* Set by whatever took its bit in `idle_mask`, to end its wait. */
   pthread_t thread;
 #ifdef PROC_TSAN
-  void* fiber; /**< ThreadSanitizer's name for its thread's own stack. */
+  void* fiber; /* ThreadSanitizer's name for its thread's own stack. */
 #endif
 } proc_worker;
 
 typedef struct jello_process {
-  pthread_mutex_t mu;  /**< Guards its inbox, `parked`, `off`, `done` and writes to `stopping`. */
-  struct jello_vm* vm; /**< NULL once its VM is freed; nothing runs before it finishes. */
-  proc_sched* sched;   /**< Read only while it has yet to finish, as it may be freed after. */
-  proc_worker* worker; /**< The scheduler running it, or the last to, or scheduler 0. */
+  pthread_mutex_t mu;  /* Guards its inbox, `parked`, `off`, `done` and writes to `stopping`. */
+  struct jello_vm* vm; /* NULL once its VM is freed; nothing runs before it finishes. */
+  proc_sched* sched;   /* Read only while it has yet to finish, as it may be freed after. */
+  proc_worker* worker; /* The scheduler running it, or the last to, or scheduler 0. */
   proc_pool* pool;
-  uint8_t* slot; /**< NULL for the main process. */
-  void* sp;      /**< Its native stack pointer while it is not running. */
+  uint8_t* slot; /* NULL for the main process. */
+  void* sp;      /* Its native stack pointer while it is not running. */
 #ifdef PROC_TSAN
-  void* fiber; /**< ThreadSanitizer's name for its stack. */
+  void* fiber; /* ThreadSanitizer's name for its stack. */
 #endif
-  const struct jello_function* body; /**< What it runs, a root of its VM until it starts. */
-  struct jello_process* queued;      /**< The next in its run queue. */
-  struct jello_process* live_prev;   /**< In its scheduler's list of unfinished processes. */
+  const struct jello_function* body; /* What it runs, a root of its VM until it starts. */
+  struct jello_process* queued;      /* The next in its run queue. */
+  struct jello_process* live_prev;   /* In its scheduler's list of unfinished processes. */
   struct jello_process* live_next;
-  struct jello_process* joiners; /**< Processes parked joining it, through join_next. */
-  struct jello_process* joining; /**< The process it is parked joining. */
+  struct jello_process* joiners; /* Processes parked joining it, through join_next. */
+  struct jello_process* joining; /* The process it is parked joining. */
   struct jello_process* join_prev;
   struct jello_process* join_next;
-  struct jello_process* owner;    /**< The process whose finishing stops it, unless detached. */
-  struct jello_process* children; /**< The unfinished processes it owns, through sibling_next. */
+  struct jello_process* owner;    /* The process whose finishing stops it, unless detached. */
+  struct jello_process* children; /* The unfinished processes it owns, through sibling_next. */
   struct jello_process* sibling_prev;
   struct jello_process* sibling_next;
-  vm_parcel* inbox; /**< Messages not yet received, a ring of inbox_cap, a power of two. */
+  vm_parcel* inbox; /* Messages not yet received, a ring of inbox_cap, a power of two. */
   uint32_t inbox_head;
   uint32_t inbox_len;
   uint32_t inbox_cap;
   _Atomic uint32_t refs;
-  uint8_t parked; /**< A PROC_PARK_* value; still set when woken because nothing could run. */
+  uint8_t parked; /* A PROC_PARK_* value; still set when woken because nothing could run. */
   uint8_t off;
-  _Atomic uint8_t stopping; /**< Set under `mu` by proc_stop, to the first reason it was given. */
-  _Atomic uint8_t done;     /**< Set, once it has finished, after how it did is recorded. */
+  _Atomic uint8_t stopping; /* Set under `mu` by proc_stop, to the first reason it was given. */
+  _Atomic uint8_t done;     /* Set, once it has finished, after how it did is recorded. */
   uint8_t closed;
-  uint8_t deadlocked; /**< Set under `mu` when a stalled main process waiting on it blames it, so
+  uint8_t deadlocked; /* Set under `mu` when a stalled main process waiting on it blames it, so
                            that its park traps DEADLOCK. */
-  uint8_t cleaning;   /**< Its own: set while its cleanups run, when a stop waits, a park traps. */
-  uint8_t polled;     /**< What the file descriptor it waits on is ready for, PROC_FD_* bits. */
-  int polled_fd;      /**< The descriptor that first ended a multi-descriptor poll wait. */
-  uint8_t poll_inbox; /**< Set under `mu` while its poll wait also ends on a message. */
-  uint8_t pinned;     /**< Run only by scheduler 0: the main process, and those spawned on main. */
-  struct proc_socket* sockets; /**< The sockets it owns, closed as it finishes; see net.c. */
-  proc_timer deadline;         /**< The deadline of its park, while it has one. */
-  proc_timer* sends;           /**< Its armed sending timers. */
-  jello_value* cleanups; /**< Its own: what onExit registered, run last first as it finishes. */
+  uint8_t cleaning;   /* Its own: set while its cleanups run, when a stop waits, a park traps. */
+  uint8_t polled;     /* What the file descriptor it waits on is ready for, PROC_FD_* bits. */
+  int polled_fd;      /* The descriptor that first ended a multi-descriptor poll wait. */
+  uint8_t poll_inbox; /* Set under `mu` while its poll wait also ends on a message. */
+  uint8_t pinned;     /* Run only by scheduler 0: the main process, and those spawned on main. */
+  struct proc_socket* sockets; /* The sockets it owns, closed as it finishes; see net.c. */
+  proc_timer deadline;         /* The deadline of its park, while it has one. */
+  proc_timer* sends;           /* Its armed sending timers. */
+  jello_value* cleanups;       /* Its own: what onExit registered, run last first as it finishes. */
   uint32_t ncleanups;
-  uint32_t cleanup_windows;    /**< Reduction windows the cleanup running has used. */
-  jello_trap_code trap;        /**< Why it trapped, once it has finished. */
+  uint32_t cleanup_windows; /* Reduction windows the cleanup running has used. */
+  jello_trap_code trap;     /* Why it trapped, once it has finished. */
   jello_value exit_value;
   vm_parcel exit;
-  jello_numeric_result result; /**< Its body's result, once it has finished normally. */
+  jello_numeric_result result; /* Its body's result, once it has finished normally. */
 } jello_process;
 
 struct proc_sched {
-  pthread_mutex_t* lock;     /**< Guards the process tree, joins, replies, timers and `ending`. */
+  pthread_mutex_t* lock; /* Guards the process tree, joins, replies, timers and `ending`. */
   pthread_mutex_t idle_lock;
   pthread_cond_t main_cv;
   _Atomic uint32_t pinned_ready;
   uint8_t main_idle;
-  _Atomic uint8_t main_waiting; /**< Whether scheduler 0 waits for work, the main process parked. */
-  _Atomic uint8_t shutdown;     /**< Set once every process has finished, to end the threads. */
-  uint8_t start_failed;         /**< Set once a scheduler's thread has failed to start. */
-  _Atomic uint32_t idle;        /**< Schedulers other than 0 waiting for work. */
+  _Atomic uint8_t main_waiting; /* Whether scheduler 0 waits for work, the main process parked. */
+  _Atomic uint8_t shutdown;     /* Set once every process has finished, to end the threads. */
+  uint8_t start_failed;         /* Set once a scheduler's thread has failed to start. */
+  _Atomic uint32_t idle;        /* Schedulers other than 0 waiting for work. */
   _Atomic uint64_t idle_mask[PROC_IDLE_WORDS];
   _Atomic uint32_t spinning;
-  _Atomic uint32_t started;  /**< Schedulers whose threads have started, 0 included. */
+  _Atomic uint32_t started; /* Schedulers whose threads have started, 0 included. */
   uint32_t nworkers;
-  proc_worker* workers; /**< Scheduler 0, then the others. */
-  jello_process* main;  /**< The main process; never finishes while the schedulers run. */
-  uint8_t ending;       /**< In proc_end_all, which stops processes spawned meanwhile too. */
-  jello_process* live;  /**< The unfinished processes, the main process aside. */
-  proc_timer** timers;  /**< A binary min-heap by due time. */
+  proc_worker* workers; /* Scheduler 0, then the others. */
+  jello_process* main;  /* The main process; never finishes while the schedulers run. */
+  uint8_t ending;       /* In proc_end_all, which stops processes spawned meanwhile too. */
+  jello_process* live;  /* The unfinished processes, the main process aside. */
+  proc_timer** timers;  /* A binary min-heap by due time. */
   uint32_t ntimers;
   uint32_t timers_cap;
-  _Atomic uint64_t next_due; /**< The first timer's due time, or 0 when there is none. */
-  uint64_t epoch;            /**< When it started, by proc_now. */
-  uint64_t clock_offset;     /**< Test-only milliseconds added to proc_clock. */
+  _Atomic uint64_t next_due; /* The first timer's due time, or 0 when there is none. */
+  uint64_t epoch;            /* When it started, by proc_now. */
+  uint64_t clock_offset;     /* Test-only milliseconds added to proc_clock. */
 
   _Alignas(64) _Atomic uint32_t outside;
   _Alignas(64) pthread_mutex_t native_lock;
 
-  pthread_cond_t native_cv;      /**< Where its idle threads wait for a call. */
-  proc_native_call* native_head; /**< Calls queued for it, first in first out. */
+  pthread_cond_t native_cv;      /* Where its idle threads wait for a call. */
+  proc_native_call* native_head; /* Calls queued for it, first in first out. */
   proc_native_call* native_tail;
-  uint32_t native_queued; /**< How many calls are queued. */
-  uint32_t native_idle;   /**< Its threads waiting for a call. */
+  uint32_t native_queued; /* How many calls are queued. */
+  uint32_t native_idle;   /* Its threads waiting for a call. */
   uint32_t native_nthreads;
   pthread_t native_threads[PROC_MAX_NATIVE_THREADS];
-  uint8_t native_shutdown; /**< Set once every process has finished, to end its threads. */
+  uint8_t native_shutdown; /* Set once every process has finished, to end its threads. */
 
-  pthread_mutex_t poll_lock; /**< Guards `polling` and adding chunks to the poller's table. */
-  proc_poller poller;        /**< Opened, and its thread started, by the first proc_poll_open. */
+  pthread_mutex_t poll_lock; /* Guards `polling` and adding chunks to the poller's table. */
+  proc_poller poller;        /* Opened, and its thread started, by the first proc_poll_open. */
   pthread_t poll_thread;
-  uint8_t polling; /**< Set once the poller is open and its thread started. */
+  uint8_t polling; /* Set once the poller is open and its thread started. */
   proc_poll_desc* _Atomic poll_chunks[PROC_POLL_CHUNKS];
 
-  proc_pool pool;            /**< Slots of the default sizes. */
-  pthread_mutex_t pool_lock; /**< Guards every pool its processes' slots come from. */
+  proc_pool pool;            /* Slots of the default sizes. */
+  pthread_mutex_t pool_lock; /* Guards every pool its processes' slots come from. */
 };
 
 static inline uint64_t proc_switches(const proc_sched* s) {
@@ -346,10 +347,13 @@ void vm_net_send_to_address(struct jdlo_ctx* c);
 void vm_net_close(struct jdlo_ctx* c);
 void vm_net_local_port(struct jdlo_ctx* c);
 void vm_net_local_host(struct jdlo_ctx* c);
+void vm_net_local_ip(struct jdlo_ctx* c);
 void vm_net_peer_host(struct jdlo_ctx* c);
+void vm_net_peer_ip(struct jdlo_ctx* c);
 void vm_net_peer_port(struct jdlo_ctx* c);
 void vm_net_peer_address(struct jdlo_ctx* c);
 void vm_net_address_host(struct jdlo_ctx* c);
+void vm_net_address_ip(struct jdlo_ctx* c);
 void vm_net_address_port(struct jdlo_ctx* c);
 void vm_net_error(struct jdlo_ctx* c);
 void vm_net_error_text(struct jdlo_ctx* c);
@@ -394,10 +398,10 @@ void proc_wait_all(struct jello_vm* vm);
 void proc_end_all(struct jello_vm* vm);
 
 typedef struct proc_reply {
-  jdl_refs refs;   /**< The handles holding it, in any process. */
-  vm_parcel value; /**< What was sent, once `sent`, for each holder to read a copy of. */
+  jdl_refs refs;   /* The handles holding it, in any process. */
+  vm_parcel value; /* What was sent, once `sent`, for each holder to read a copy of. */
   uint8_t sent;
-  jello_process* waiter; /**< The process waiting for it, while one does. */
+  jello_process* waiter; /* The process waiting for it, while one does. */
 } proc_reply;
 
 int proc_reply_send(struct jello_vm* vm, proc_reply* r, vm_parcel* value);
