@@ -34,6 +34,11 @@
  * first receive or send. The listener must be bound shared, so that the two can share an
  * address. */
 
+#ifdef __APPLE__
+/* Names the IPv6 receive options that report hop limit and traffic class. */
+#define __APPLE_USE_RFC_3542 1
+#endif
+
 #include <jello/internal/jdll_internal.h>
 #include <jello/internal/proc_internal.h>
 #include <jello/internal/sockets.h>
@@ -72,12 +77,16 @@ typedef struct proc_socket {
   const net_tls_ops* tls_ops; /* The table of the TLS library that made `tls`. */
   int datagram;               /* Whether `tls` is DTLS's, whose reads are whole records. */
   int icmp; /* Whether ICMP errors for its datagrams reach it, through Linux's error queue. */
+  int headers; /* Whether it notes each datagram's TTL and TOS, or hop limit and traffic class. */
+  int32_t ttl; /* The last datagram's TTL or hop limit, -1 when it had none or `headers` is 0. */
+  int32_t tos; /* The last datagram's TOS or traffic class, likewise. */
   /* The address, ICMP type and code of the last ICMP error taken from that queue and not yet
    * given out; none while `unreachable_len` is 0. */
   struct sockaddr_storage unreachable;
   socklen_t unreachable_len;
   uint8_t unreachable_type;
   uint8_t unreachable_code;
+  uint32_t unreachable_info; /* The error's extra data: the next-hop MTU. */
   /* A DTLS listener's last NET_HELLOS accepted ClientHellos, by their random bytes, so that one
    * resent before its socket opened opens no second; NULL before its first. */
   uint64_t* hellos;
@@ -614,6 +623,50 @@ void vm_net_udp_traffic_class(jdlo_ctx* c) {
   else udp_option(c, fd, IPPROTO_IP, IP_TOS, n);
 }
 
+#ifndef _WIN32
+/* Receives a datagram on FD as recvfrom does, and notes in K the TTL and TOS, or the hop limit and
+ * traffic class, it came with: -1 for one it came without. */
+static ssize_t recv_headers(proc_socket* k, int fd, void* buf, size_t len, struct sockaddr* from,
+                            socklen_t* from_len) {
+  union {
+    struct cmsghdr align;
+    char bytes[CMSG_SPACE(sizeof(int)) * 2];
+  } control;
+  struct iovec io = {buf, len};
+  struct msghdr msg;
+  memset(&msg, 0, sizeof msg);
+  msg.msg_name = from;
+  msg.msg_namelen = *from_len;
+  msg.msg_iov = &io;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control.bytes;
+  msg.msg_controllen = sizeof control.bytes;
+  ssize_t n = recvmsg(fd, &msg, 0);
+  if(n < 0) return n;
+  *from_len = msg.msg_namelen;
+  k->ttl = k->tos = -1;
+  for(struct cmsghdr* m = CMSG_FIRSTHDR(&msg); m; m = CMSG_NXTHDR(&msg, m)) {
+    size_t size = m->cmsg_len - CMSG_LEN(0);
+    int value;
+    if(size == 1) value = *CMSG_DATA(m);
+    else if(size >= sizeof value) memcpy(&value, CMSG_DATA(m), sizeof value);
+    else continue;
+    /* Linux names the IPv4 values by the option, the BSDs by the option that asked for them. */
+    if(m->cmsg_level == IPPROTO_IP) {
+      if(m->cmsg_type == IP_TTL || m->cmsg_type == IP_RECVTTL) k->ttl = value;
+      else if(m->cmsg_type == IP_TOS || m->cmsg_type == IP_RECVTOS) k->tos = value;
+    }
+#if defined(IPV6_HOPLIMIT) && defined(IPV6_TCLASS)
+    else if(m->cmsg_level == IPPROTO_IPV6) {
+      if(m->cmsg_type == IPV6_HOPLIMIT) k->ttl = value;
+      else if(m->cmsg_type == IPV6_TCLASS) k->tos = value;
+    }
+#endif
+  }
+  return n;
+}
+#endif
+
 /* Takes the oldest ICMP error from FD's Linux error queue into K's slot; 0 when there is none. */
 static int udp_unreachable(proc_socket* k, int fd) {
 #ifdef __linux__
@@ -636,6 +689,7 @@ static int udp_unreachable(proc_socket* k, int fd) {
     k->unreachable_len = msg.msg_namelen;
     k->unreachable_type = error->ee_type;
     k->unreachable_code = error->ee_code;
+    k->unreachable_info = error->ee_info;
     return 1;
   }
   return 1; /* An entry of another origin, taken all the same. */
@@ -674,6 +728,50 @@ void vm_net_udp_report_unreachable(jdlo_ctx* c) {
   jdl_return_bool(c, 0);
 }
 
+/* Has a plain UDP socket note the TTL and TOS, or hop limit and traffic class, of each datagram
+ * it receives, or stop; false where the platform cannot, for a secured socket, and on Windows. */
+void vm_net_udp_report_headers(jdlo_ctx* c) {
+  proc_socket* k;
+  int fd, family = udp_family(c, &fd, &k), on = jdl_arg_bool(c, 1), ok = 0;
+#ifndef _WIN32
+  if(family && !k->tls) {
+    if(family == AF_INET6) {
+#if defined(IPV6_RECVHOPLIMIT) && defined(IPV6_RECVTCLASS)
+      ok = setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on, sizeof on) == 0 &&
+           setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &on, sizeof on) == 0;
+#endif
+    } else {
+      ok = setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &on, sizeof on) == 0 &&
+           setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &on, sizeof on) == 0;
+    }
+    if(ok) {
+      k->headers = on;
+      k->ttl = k->tos = -1;
+    }
+  }
+#else
+  (void)k;
+  (void)fd;
+  (void)family;
+  (void)on;
+#endif
+  jdl_return_bool(c, ok);
+}
+
+/* The last datagram received's TTL and TOS, or hop limit and traffic class, as two bytes; none
+ * for a socket not noting them or a datagram that came without. */
+void vm_net_udp_headers(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  if(fd < 0 || !k->headers || k->ttl < 0 || k->tos < 0) {
+    jdl_return_bytes_copy(c, NULL, 0);
+    return;
+  }
+  uint8_t data[2] = {(uint8_t)k->ttl, (uint8_t)k->tos};
+  jdl_return_bytes_copy(c, data, 2);
+}
+
 void vm_net_udp_unreachable(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
@@ -683,13 +781,15 @@ void vm_net_udp_unreachable(jdlo_ctx* c) {
     jdl_return_bytes_copy(c, NULL, 0);
     return;
   }
-  uint8_t data[sizeof k->unreachable + 3];
+  uint8_t data[sizeof k->unreachable + 7];
   data[0] = (uint8_t)k->unreachable_len;
   memcpy(data + 1, &k->unreachable, (size_t)k->unreachable_len);
   data[1 + k->unreachable_len] = k->unreachable_type;
   data[2 + k->unreachable_len] = k->unreachable_code;
+  for(uint32_t i = 0; i < 4; i++)
+    data[3 + k->unreachable_len + i] = (uint8_t)(k->unreachable_info >> (24 - 8 * i));
   k->unreachable_len = 0;
-  jdl_return_bytes_copy(c, data, (uint32_t)(3 + data[0]));
+  jdl_return_bytes_copy(c, data, (uint32_t)(7 + data[0]));
 }
 
 /* Opens a datagram socket at optional local arguments 2 and 3, then connects it to arguments 0
@@ -844,8 +944,14 @@ static void receive(jdlo_ctx* c, int from) {
     struct sockaddr_storage peer;
     memset(&peer, 0, sizeof peer);
     socklen_t peer_len = sizeof peer;
-    ssize_t n = from ? jello_recvfrom(fd, buf, (size_t)max, (struct sockaddr*)&peer, &peer_len)
-                     : jello_recv(fd, buf, (size_t)max);
+    ssize_t n;
+#ifndef _WIN32
+    if(from && k->headers)
+      n = recv_headers(k, fd, buf, (size_t)max, (struct sockaddr*)&peer, &peer_len);
+    else
+#endif
+      n = from ? jello_recvfrom(fd, buf, (size_t)max, (struct sockaddr*)&peer, &peer_len)
+               : jello_recv(fd, buf, (size_t)max);
     if(n >= 0) {
       if(from) {
         memcpy(&k->peer, &peer, (size_t)peer_len);
