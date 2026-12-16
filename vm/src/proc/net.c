@@ -11,7 +11,9 @@
  * and its receiver owns it once it takes the message, or the new process from its start. A
  * message never taken closes it, and one that cannot be sent gives it back. Copies of globals
  * and exit values hold one that is not theirs, which reads as closed. A socket closes when its
- * owner closes it or finishes, or else once its last handle is collected.
+ * owner closes it or finishes, or else once its last handle is collected. A send-only copy of a
+ * datagram socket, from net_sender, is a socket of its own to move and close, which sends from
+ * the original's address and port and receives nothing.
  *
  * A call that fails returns null, an empty Bytes or false, and records why for the calling VM,
  * where net_error reads it: an errno value, a getaddrinfo error past NET_GAI, a TLS error past
@@ -77,6 +79,7 @@ typedef struct proc_socket {
   const net_tls_ops* tls_ops; /* The table of the TLS library that made `tls`. */
   int datagram;               /* Whether `tls` is DTLS's, whose reads are whole records. */
   int icmp; /* Whether ICMP errors for its datagrams reach it, through Linux's error queue. */
+  int sender;  /* Whether it is a send-only duplicate of a datagram socket, made by net_sender. */
   int headers; /* Whether it notes each datagram's TTL and TOS, or hop limit and traffic class. */
   int32_t ttl; /* The last datagram's TTL or hop limit, -1 when it had none or `headers` is 0. */
   int32_t tos; /* The last datagram's TOS or traffic class, likewise. */
@@ -263,14 +266,23 @@ void proc_sockets_end(jello_process* p) {
 
 static void failed(jdlo_ctx* c, int32_t err) { c->vm->net_error = err; }
 
-static int arg_fd(jdlo_ctx* c, jello_process** p, proc_socket** k) {
+/* The descriptor of argument 0, when this process owns that socket; a send-only duplicate counts
+ * only when SENDING. */
+static int arg_fd_of(jdlo_ctx* c, jello_process** p, proc_socket** k, int sending) {
   failed(c, 0);
   *p = proc_self_or_fail(c);
   *k = *p ? (proc_socket*)proc_arg_handle(c, 0, &proc_socket_class) : NULL;
   if(!*k) return -1;
-  int fd = owner_of(*k) == *p ? (*k)->fd : -1;
+  int fd = owner_of(*k) == *p && (sending || !(*k)->sender) ? (*k)->fd : -1;
   if(fd < 0) failed(c, NET_CLOSED);
   return fd;
+}
+
+static int arg_fd(jdlo_ctx* c, jello_process** p, proc_socket** k) { return arg_fd_of(c, p, k, 0); }
+
+/* As arg_fd, but a send-only copy counts too. */
+static int arg_send_fd(jdlo_ctx* c, jello_process** p, proc_socket** k) {
+  return arg_fd_of(c, p, k, 1);
 }
 
 void vm_net_wait_any(jdlo_ctx* c) {
@@ -299,7 +311,7 @@ void vm_net_wait_any(jdlo_ctx* c) {
     proc_socket* k = h && h->h.kind == JELLO_OBJ_HANDLE && h->cls == &proc_socket_class
                          ? (proc_socket*)h->payload
                          : NULL;
-    if(!k || owner_of(k) != p || k->fd < 0) {
+    if(!k || owner_of(k) != p || k->fd < 0 || k->sender) {
       free(fds);
       jdl_fail(c, "net_wait_any source is closed");
       return;
@@ -1072,7 +1084,7 @@ void vm_net_send(jdlo_ctx* c) {
 void vm_net_send_to(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
-  int fd = arg_fd(c, &p, &k);
+  int fd = arg_send_fd(c, &p, &k);
   net_addrs ai;
   int sent = 0;
   if(fd >= 0 && k->tls) failed(c, EINVAL);
@@ -1107,7 +1119,7 @@ static int address_from_bytes(jdlo_ctx* c, int index, struct sockaddr_storage* a
 void vm_net_send_to_address(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
-  int fd = arg_fd(c, &p, &k);
+  int fd = arg_send_fd(c, &p, &k);
   struct sockaddr_storage address;
   socklen_t address_len = 0;
   int sent = 0;
@@ -1123,10 +1135,35 @@ void vm_net_send_to_address(jdlo_ctx* c) {
   if(!c->failed) jdl_return_bool(c, sent);
 }
 
-void vm_net_close(jdlo_ctx* c) {
+/* Makes a send-only socket on a duplicate of a datagram socket's descriptor, which the caller owns
+ * and may send to another process. It sends from the original's address and port, and stays open
+ * when the original closes, and the other way round. */
+void vm_net_sender(jdlo_ctx* c) {
   jello_process* p;
   proc_socket* k;
   int fd = arg_fd(c, &p, &k);
+  int type = 0;
+  proc_socket* sender = NULL;
+  if(fd >= 0 && (k->tls || jello_sock_option(fd, SO_TYPE, &type) < 0 || type != SOCK_DGRAM)) {
+    failed(c, EINVAL);
+  } else if(fd >= 0) {
+    int copy = jello_sock_duplicate(fd);
+    if(copy < 0 || !watch_fd(c->vm, copy, 0)) failed(c, errno);
+    else sender = new_socket(c, copy, NULL, 0);
+  }
+  if(sender) {
+    sender->sender = 1;
+    sender->icmp = k->icmp; /* So its sends retry past a pending ICMP error as the socket's do. */
+    return_new(c, p, sender);
+  } else if(!c->failed) {
+    jdl_return_null(c);
+  }
+}
+
+void vm_net_close(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_send_fd(c, &p, &k);
   if(fd >= 0) {
     pthread_mutex_lock(&net_lock);
     close_locked(k, p);

@@ -585,6 +585,7 @@ static const jello_jdll_export VM_EXPORTS[] = {
     {"net_receive_from", vm_net_receive_from, Y, 4, {D, I, I, I}, 0},
     {"net_send_to", vm_net_send_to, B, 4, {D, Y, Y, I}, 0},
     {"net_send_to_address", vm_net_send_to_address, B, 3, {D, Y, Y}, 0},
+    {"net_sender", vm_net_sender, D, 1, {D}, 0},
     {"net_close", vm_net_close, B, 1, {D}, 0},
     {"net_local_port", vm_net_local_port, I, 1, {D}, 0},
     {"net_local_host", vm_net_local_host, Y, 1, {D}, 0},

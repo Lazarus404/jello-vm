@@ -347,6 +347,7 @@ void vm_net_receive_from(struct jdlo_ctx* c);
 void vm_net_write(struct jdlo_ctx* c);
 void vm_net_send_to(struct jdlo_ctx* c);
 void vm_net_send_to_address(struct jdlo_ctx* c);
+void vm_net_sender(struct jdlo_ctx* c);
 void vm_net_close(struct jdlo_ctx* c);
 void vm_net_local_port(struct jdlo_ctx* c);
 void vm_net_local_host(struct jdlo_ctx* c);

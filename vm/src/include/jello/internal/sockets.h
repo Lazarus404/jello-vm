@@ -117,6 +117,22 @@ static inline int jello_sock_readable(int fd) {
 #endif
 }
 
+/** A second descriptor for the socket @p fd, which sends and receives as it does and closes apart
+ * from it; -1 with errno set. */
+static inline int jello_sock_duplicate(int fd) {
+#ifdef _WIN32
+  WSAPROTOCOL_INFOW info;
+  if(WSADuplicateSocketW(JELLO_SOCKET(fd), GetCurrentProcessId(), &info) != 0) {
+    return jello_sock_failed();
+  }
+  SOCKET s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
+                        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  return s == INVALID_SOCKET ? jello_sock_failed() : (int)(uint32_t)s;
+#else
+  return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+#endif
+}
+
 static inline int jello_sock_nonblocking(int fd) {
 #ifdef _WIN32
   u_long on = 1;
