@@ -569,6 +569,7 @@ static const jello_jdll_export VM_EXPORTS[] = {
     {"net_tcp_listen", vm_net_tcp_listen, D, 3, {Y, I, B}, 0},
     {"net_tcp_accept", vm_net_tcp_accept, D, 2, {D, I}, 0},
     {"net_tcp_connect", vm_net_tcp_connect, D, 3, {Y, I, I}, 0},
+    {"net_tcp_connect_from", vm_net_tcp_connect_from, D, 5, {Y, I, I, Y, I}, 0},
     {"net_udp_bind", vm_net_udp_bind, D, 3, {Y, I, B}, 0},
     {"net_udp_connect", vm_net_udp_connect, D, 5, {Y, I, Y, I, B}, 0},
     {"net_udp_dont_fragment", vm_net_udp_dont_fragment, B, 2, {D, B}, 0},

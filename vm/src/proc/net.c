@@ -868,23 +868,58 @@ void vm_net_tcp_accept(jdlo_ctx* c) {
   if(!c->failed) jdl_return_null(c);
 }
 
-void vm_net_tcp_connect(jdlo_ctx* c) {
+/* Opens a socket of A's family, bound to the local address in LOCAL of that family when LOCAL has
+ * a list, sharing its port with other sockets bound to it; -1 with *ERR set, or with errno left
+ * alone when LOCAL has none of the family. */
+static int connecting_fd(jdlo_ctx* c, const struct addrinfo* a, const net_addrs* local, int* err) {
+  const struct addrinfo* at = NULL;
+  if(local) {
+    for(at = local->list; at && at->ai_family != a->ai_family; at = at->ai_next) {}
+    if(!at) {
+      *err = EADDRNOTAVAIL;
+      return -1;
+    }
+  }
+  int fd = open_fd(c->vm, a->ai_family, SOCK_STREAM);
+  if(fd < 0) {
+    *err = errno;
+    return -1;
+  }
+  if(at) {
+    jello_sock_reuse_addr(fd, SOCK_STREAM);
+    if((a->ai_family == AF_INET6 && jello_sock_v6only(fd, !v4_mapped(a->ai_addr)) < 0) ||
+       jello_sock_reuse_port(fd) < 0 ||
+       jello_bind(fd, at->ai_addr, (socklen_t)at->ai_addrlen) < 0) {
+      *err = errno;
+      close_fd(c->vm, fd);
+      return -1;
+    }
+  }
+  return fd;
+}
+
+/* Connects to arguments 0 and 1 within argument 2 milliseconds, from the address at arguments 3
+ * and 4 when WITH_LOCAL. */
+static void tcp_connect(jdlo_ctx* c, int with_local) {
   failed(c, 0);
   jello_process* p = proc_self_or_fail(c);
   net_addrs ai;
+  net_addrs local;
   if(!p) return;
   if(!resolve(c, 0, 1, SOCK_STREAM, 0, &ai)) {
+    jdl_return_null(c);
+    return;
+  }
+  if(with_local && !resolve(c, 3, 4, SOCK_STREAM, 1, &local)) {
+    addrs_free(&ai);
     jdl_return_null(c);
     return;
   }
   uint64_t deadline = proc_deadline(jdl_arg_i32(c, 2));
   int err = ECONNREFUSED;
   for(struct addrinfo* a = ai.list; a; a = a->ai_next) {
-    int fd = open_fd(c->vm, a->ai_family, SOCK_STREAM);
-    if(fd < 0) {
-      err = errno;
-      continue;
-    }
+    int fd = connecting_fd(c, a, with_local ? &local : NULL, &err);
+    if(fd < 0) continue;
     int r = jello_connect(fd, a->ai_addr, (socklen_t)a->ai_addrlen);
     if(r < 0 && errno == EINPROGRESS) {
       if(await(c, fd, PROC_FD_WRITE, deadline)) {
@@ -899,16 +934,24 @@ void vm_net_tcp_connect(jdlo_ctx* c) {
     if(r == 0) {
       return_socket(c, p, fd, a->ai_addr, (socklen_t)a->ai_addrlen);
       addrs_free(&ai);
+      if(with_local) addrs_free(&local);
       return;
     }
     close_fd(c->vm, fd);
     if(c->failed || err == NET_TIMEOUT) break;
   }
   addrs_free(&ai);
+  if(with_local) addrs_free(&local);
   if(c->failed) return;
   failed(c, err);
   jdl_return_null(c);
 }
+
+void vm_net_tcp_connect(jdlo_ctx* c) { tcp_connect(c, 0); }
+
+/* As net_tcp_connect, from the local address at arguments 3 and 4, which another socket bound with
+ * net_tcp_listen's sharing argument may hold. */
+void vm_net_tcp_connect_from(jdlo_ctx* c) { tcp_connect(c, 1); }
 
 static void receive(jdlo_ctx* c, int from) {
   uint32_t also = jdl_arg_i32(c, 3) ? PROC_FD_MESSAGE : 0u;

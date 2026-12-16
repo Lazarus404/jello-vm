@@ -341,6 +341,7 @@ void vm_net_udp_headers(struct jdlo_ctx* c);
 void vm_net_send(struct jdlo_ctx* c);
 void vm_net_tcp_accept(struct jdlo_ctx* c);
 void vm_net_tcp_connect(struct jdlo_ctx* c);
+void vm_net_tcp_connect_from(struct jdlo_ctx* c);
 void vm_net_read(struct jdlo_ctx* c);
 void vm_net_receive_from(struct jdlo_ctx* c);
 void vm_net_write(struct jdlo_ctx* c);
