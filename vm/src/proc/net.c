@@ -81,6 +81,10 @@ typedef struct proc_socket {
   int icmp; /* Whether ICMP errors for its datagrams reach it, through Linux's error queue. */
   int sender;  /* Whether it is a send-only duplicate of a datagram socket, made by net_sender. */
   int headers; /* Whether it notes each datagram's TTL and TOS, or hop limit and traffic class. */
+  int connected; /* Whether it is a datagram socket connected to one peer. */
+  /* An error that net_receive_many met after taking datagrams, for the next receive to report; 0
+   * for none. */
+  int pending;
   int32_t ttl; /* The last datagram's TTL or hop limit, -1 when it had none or `headers` is 0. */
   int32_t tos; /* The last datagram's TOS or traffic class, likewise. */
   /* The address, ICMP type and code of the last ICMP error taken from that queue and not yet
@@ -728,13 +732,40 @@ void vm_net_udp_traffic_class(jdlo_ctx* c) {
 }
 
 #ifndef _WIN32
-/* Receives a datagram on FD as recvfrom does, and notes in K the TTL and TOS, or the hop limit and
- * traffic class, it came with: -1 for one it came without. */
-static ssize_t recv_headers(proc_socket* k, int fd, void* buf, size_t len, struct sockaddr* from,
-                            socklen_t* from_len) {
+/* The room a datagram's TTL and TOS, or hop limit and traffic class, take in its control data. */
+#define NET_CONTROL (CMSG_SPACE(sizeof(int)) * 2)
+
+/* Notes in TTL and TOS the TTL and TOS, or the hop limit and traffic class, that the datagram MSG
+ * describes came with: -1 for one it came without. */
+static void note_headers(struct msghdr* msg, int* ttl, int* tos) {
+  *ttl = *tos = -1;
+  for(struct cmsghdr* m = CMSG_FIRSTHDR(msg); m; m = CMSG_NXTHDR(msg, m)) {
+    size_t size = m->cmsg_len - CMSG_LEN(0);
+    int value;
+    if(size == 1) value = *CMSG_DATA(m);
+    else if(size >= sizeof value) memcpy(&value, CMSG_DATA(m), sizeof value);
+    else continue;
+    /* Linux names the IPv4 values by the option, the BSDs by the option that asked for them. */
+    if(m->cmsg_level == IPPROTO_IP) {
+      if(m->cmsg_type == IP_TTL || m->cmsg_type == IP_RECVTTL) *ttl = value;
+      else if(m->cmsg_type == IP_TOS || m->cmsg_type == IP_RECVTOS) *tos = value;
+    }
+#if defined(IPV6_HOPLIMIT) && defined(IPV6_TCLASS)
+    else if(m->cmsg_level == IPPROTO_IPV6) {
+      if(m->cmsg_type == IPV6_HOPLIMIT) *ttl = value;
+      else if(m->cmsg_type == IPV6_TCLASS) *tos = value;
+    }
+#endif
+  }
+}
+
+/* Receives a datagram on FD as recvfrom does, and notes in TTL and TOS the TTL and TOS, or the hop
+ * limit and traffic class, it came with: -1 for one it came without. */
+static ssize_t recv_headers(int fd, void* buf, size_t len, struct sockaddr* from,
+                            socklen_t* from_len, int* ttl, int* tos) {
   union {
     struct cmsghdr align;
-    char bytes[CMSG_SPACE(sizeof(int)) * 2];
+    char bytes[NET_CONTROL];
   } control;
   struct iovec io = {buf, len};
   struct msghdr msg;
@@ -748,25 +779,7 @@ static ssize_t recv_headers(proc_socket* k, int fd, void* buf, size_t len, struc
   ssize_t n = recvmsg(fd, &msg, 0);
   if(n < 0) return n;
   *from_len = msg.msg_namelen;
-  k->ttl = k->tos = -1;
-  for(struct cmsghdr* m = CMSG_FIRSTHDR(&msg); m; m = CMSG_NXTHDR(&msg, m)) {
-    size_t size = m->cmsg_len - CMSG_LEN(0);
-    int value;
-    if(size == 1) value = *CMSG_DATA(m);
-    else if(size >= sizeof value) memcpy(&value, CMSG_DATA(m), sizeof value);
-    else continue;
-    /* Linux names the IPv4 values by the option, the BSDs by the option that asked for them. */
-    if(m->cmsg_level == IPPROTO_IP) {
-      if(m->cmsg_type == IP_TTL || m->cmsg_type == IP_RECVTTL) k->ttl = value;
-      else if(m->cmsg_type == IP_TOS || m->cmsg_type == IP_RECVTOS) k->tos = value;
-    }
-#if defined(IPV6_HOPLIMIT) && defined(IPV6_TCLASS)
-    else if(m->cmsg_level == IPPROTO_IPV6) {
-      if(m->cmsg_type == IPV6_HOPLIMIT) k->ttl = value;
-      else if(m->cmsg_type == IPV6_TCLASS) k->tos = value;
-    }
-#endif
-  }
+  note_headers(&msg, ttl, tos);
   return n;
 }
 #endif
@@ -940,7 +953,11 @@ void vm_net_udp_connect(jdlo_ctx* c) {
     }
   }
   if(fd >= 0) {
-    return_socket(c, p, fd, chosen->ai_addr, (socklen_t)chosen->ai_addrlen);
+    proc_socket* k = new_socket(c, fd, chosen->ai_addr, (socklen_t)chosen->ai_addrlen);
+    if(k) {
+      k->connected = 1;
+      return_new(c, p, k);
+    }
   } else {
     failed(c, err);
     jdl_return_null(c);
@@ -1057,6 +1074,29 @@ void vm_net_tcp_connect(jdlo_ctx* c) { tcp_connect(c, 0); }
  * net_tcp_listen's sharing argument may hold. */
 void vm_net_tcp_connect_from(jdlo_ctx* c) { tcp_connect(c, 1); }
 
+/* Receives a datagram on K's FD as recvfrom does, noting in TTL and TOS what it came with when K
+ * reports them. */
+static ssize_t recv_datagram(proc_socket* k, int fd, void* buf, size_t len,
+                             struct sockaddr_storage* peer, socklen_t* peer_len, int* ttl,
+                             int* tos) {
+#ifndef _WIN32
+  if(k->headers) return recv_headers(fd, buf, len, (struct sockaddr*)peer, peer_len, ttl, tos);
+#else
+  (void)k;
+  (void)ttl;
+  (void)tos;
+#endif
+  return jello_recvfrom(fd, buf, len, (struct sockaddr*)peer, peer_len);
+}
+
+/* Whether a receive on K's FD that failed with ERR failed for a pending ICMP error, now taken into
+ * K's slot, so that another call should follow. Each queued error fails one call, so one call more,
+ * counted in AGAIN, is allowed after the queue is empty. */
+static int unreachable_pending(proc_socket* k, int fd, int err, int* again) {
+  return k->icmp && err != EINTR && err != EAGAIN && err != EWOULDBLOCK &&
+         (udp_unreachable(k, fd) || !(*again)++);
+}
+
 static void receive(jdlo_ctx* c, int from) {
   uint32_t also = jdl_arg_i32(c, 3) ? PROC_FD_MESSAGE : 0u;
   jello_process* p;
@@ -1065,6 +1105,11 @@ static void receive(jdlo_ctx* c, int from) {
   int32_t max = jdl_arg_i32(c, 1);
   if(fd >= 0 && max <= 0) {
     failed(c, EINVAL);
+    fd = -1;
+  }
+  if(fd >= 0 && k->pending) {
+    failed(c, k->pending);
+    k->pending = 0;
     fd = -1;
   }
   if((uint32_t)max > NET_READ_MAX) max = (int32_t)NET_READ_MAX;
@@ -1091,14 +1136,8 @@ static void receive(jdlo_ctx* c, int from) {
     struct sockaddr_storage peer;
     memset(&peer, 0, sizeof peer);
     socklen_t peer_len = sizeof peer;
-    ssize_t n;
-#ifndef _WIN32
-    if(from && k->headers)
-      n = recv_headers(k, fd, buf, (size_t)max, (struct sockaddr*)&peer, &peer_len);
-    else
-#endif
-      n = from ? jello_recvfrom(fd, buf, (size_t)max, (struct sockaddr*)&peer, &peer_len)
-               : jello_recv(fd, buf, (size_t)max);
+    ssize_t n = from ? recv_datagram(k, fd, buf, (size_t)max, &peer, &peer_len, &k->ttl, &k->tos)
+                     : jello_recv(fd, buf, (size_t)max);
     if(n >= 0) {
       if(from) {
         memcpy(&k->peer, &peer, (size_t)peer_len);
@@ -1107,10 +1146,8 @@ static void receive(jdlo_ctx* c, int from) {
       jdl_return_bytes_copy(c, buf, (uint32_t)n);
       return;
     }
-    /* A pending ICMP error: receiveOr gives it, other receives drop it and go on. Each queued
-     * error fails one call, so one call more is allowed after the queue is empty. */
-    if(k->icmp && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK &&
-       (udp_unreachable(k, fd) || !again++)) {
+    /* A pending ICMP error: receiveOr gives it, other receives drop it and go on. */
+    if(unreachable_pending(k, fd, errno, &again)) {
       if(also && k->unreachable_len) {
         failed(c, NET_UNREACHABLE);
         break;
@@ -1126,6 +1163,165 @@ static void receive(jdlo_ctx* c, int from) {
 void vm_net_read(jdlo_ctx* c) { receive(c, 0); }
 
 void vm_net_receive_from(jdlo_ctx* c) { receive(c, 1); }
+
+/* The most datagrams net_receive_many takes in one call. */
+#define NET_BATCH_MAX 64u
+/* The most a packed datagram's sender, TTL, TOS and length take before its bytes. */
+#define NET_PACKED_HEAD (1u + (uint32_t)sizeof(struct sockaddr_storage) + 5u)
+
+/* A datagram net_receive_many took: who sent it, the TTL and TOS it came with, and its length. */
+typedef struct {
+  struct sockaddr_storage peer;
+  socklen_t peer_len;
+  int ttl;
+  int tos;
+  uint32_t len;
+} net_taken;
+
+static _Thread_local net_taken taken_buf[NET_BATCH_MAX];
+
+#ifdef __linux__
+static _Thread_local struct {
+  struct mmsghdr msgs[NET_BATCH_MAX];
+  struct iovec io[NET_BATCH_MAX];
+  /* CMSG_SPACE rounds each row to the alignment a control header needs. */
+  _Alignas(struct cmsghdr) char control[NET_BATCH_MAX][NET_CONTROL];
+} batch;
+#endif
+
+/* Receives, without waiting, up to WANT datagrams of at most MAX bytes on K's FD into the slots of
+ * SLOT bytes at BUF, each noted in TAKEN at the same index; how many. STOP is set to what ended the
+ * batch: the errno of the call that failed, EAGAIN too when a short batch shows none more was
+ * waiting, or 0 when more may be waiting. */
+static uint32_t receive_some(proc_socket* k, int fd, uint8_t* buf, uint32_t slot, uint32_t max,
+                             uint32_t want, net_taken* taken, int* stop) {
+#ifdef __linux__
+  for(uint32_t i = 0; i < want; i++) {
+    struct msghdr* m = &batch.msgs[i].msg_hdr;
+    memset(m, 0, sizeof *m);
+    batch.io[i].iov_base = buf + (size_t)i * slot + NET_PACKED_HEAD;
+    batch.io[i].iov_len = max;
+    m->msg_name = &taken[i].peer;
+    m->msg_namelen = sizeof taken[i].peer;
+    m->msg_iov = &batch.io[i];
+    m->msg_iovlen = 1;
+    if(k->headers) {
+      m->msg_control = batch.control[i];
+      m->msg_controllen = sizeof batch.control[i];
+    }
+  }
+  int n = recvmmsg(fd, batch.msgs, want, MSG_DONTWAIT, NULL);
+  if(n < 0) {
+    *stop = errno;
+    return 0;
+  }
+  for(int i = 0; i < n; i++) {
+    taken[i].peer_len = batch.msgs[i].msg_hdr.msg_namelen;
+    taken[i].len = batch.msgs[i].msg_len;
+    note_headers(&batch.msgs[i].msg_hdr, &taken[i].ttl, &taken[i].tos);
+  }
+  /* A batch is also cut short by an error pending on the socket, which only a socket that hears
+   * of ICMP errors, or is connected, can have; the next call reports it. */
+  *stop = (uint32_t)n < want && !k->icmp && !k->connected ? EAGAIN : 0;
+  return (uint32_t)n;
+#else
+  for(uint32_t n = 0; n < want; n++) {
+    net_taken* t = &taken[n];
+    t->peer_len = sizeof t->peer;
+    t->ttl = t->tos = -1;
+    ssize_t r = recv_datagram(k, fd, buf + (size_t)n * slot + NET_PACKED_HEAD, max, &t->peer,
+                              &t->peer_len, &t->ttl, &t->tos);
+    if(r < 0) {
+      *stop = errno;
+      return n;
+    }
+    t->len = (uint32_t)r;
+  }
+  *stop = 0;
+  return want;
+#endif
+}
+
+/* Takes, without waiting, the datagrams waiting on a UDP socket, up to argument 2 of them and at
+ * most NET_BATCH_MAX, each of at most argument 1 bytes, packed one after another as: the length of
+ * the sender's address, one byte, and the address; a byte that is 1 when it came with both a TTL
+ * and a TOS, or a hop limit and a traffic class, as net_udp_headers gives them, then those as a
+ * byte each; and the datagram's length, 16-bit big-endian, as a UDP datagram's always fits, and
+ * bytes. It takes fewer than that only when no more were waiting, and gives empty bytes for none.
+ * An error met after taking some is reported by the next receive. A pending ICMP error is dropped,
+ * as net_receive_from drops it. */
+void vm_net_receive_many(jdlo_ctx* c) {
+  jello_process* p;
+  proc_socket* k;
+  int fd = arg_fd(c, &p, &k);
+  int32_t max = jdl_arg_i32(c, 1);
+  int32_t count = jdl_arg_i32(c, 2);
+  if(fd >= 0 && (max <= 0 || count <= 0 || k->tls)) {
+    failed(c, EINVAL);
+    fd = -1;
+  }
+  if(fd >= 0 && k->pending) {
+    failed(c, k->pending);
+    k->pending = 0;
+    fd = -1;
+  }
+  if(fd < 0) {
+    jdl_return_bytes_copy(c, NULL, 0);
+    return;
+  }
+  uint32_t room = (uint32_t)max < NET_DATAGRAM_MAX ? (uint32_t)max : NET_DATAGRAM_MAX;
+  uint32_t want = (uint32_t)count < NET_BATCH_MAX ? (uint32_t)count : NET_BATCH_MAX;
+  uint32_t slot = NET_PACKED_HEAD + room;
+  uint8_t* buf = read_buffer(slot * want);
+  if(!buf) {
+    jdl_fail(c, "out of memory");
+    return;
+  }
+  uint32_t taken = 0;
+  int again = 0;
+  while(taken < want) {
+    int stop = 0;
+    taken += receive_some(k, fd, buf + (size_t)taken * slot, slot, room, want - taken,
+                          taken_buf + taken, &stop);
+    if(!stop || stop == EINTR) continue;
+    if(stop == EAGAIN || stop == EWOULDBLOCK) break;
+    if(unreachable_pending(k, fd, stop, &again)) {
+      k->unreachable_len = 0;
+      continue;
+    }
+    /* With datagrams already taken, the error waits for the next receive while the rest are
+     * taken; one that comes again ends the batch. */
+    if(taken && !k->pending) {
+      k->pending = stop;
+      continue;
+    }
+    if(!taken) failed(c, stop);
+    break;
+  }
+  /* Each datagram moves down over the room its slot kept for a longer head than its own. */
+  uint32_t used = 0;
+  for(uint32_t i = 0; i < taken; i++) {
+    const net_taken* t = &taken_buf[i];
+    uint8_t* at = buf + used;
+    at[0] = (uint8_t)t->peer_len;
+    memcpy(at + 1, &t->peer, (size_t)t->peer_len);
+    uint32_t head = 1u + (uint32_t)t->peer_len;
+    int both = t->ttl >= 0 && t->tos >= 0;
+    at[head] = (uint8_t)both;
+    at[head + 1] = (uint8_t)(both ? t->ttl : 0);
+    at[head + 2] = (uint8_t)(both ? t->tos : 0);
+    at[head + 3] = (uint8_t)(t->len >> 8);
+    at[head + 4] = (uint8_t)t->len;
+    head += 5u;
+    memmove(at + head, buf + (size_t)i * slot + NET_PACKED_HEAD, t->len);
+    used += head + t->len;
+  }
+  if(taken) {
+    memcpy(&k->peer, &taken_buf[taken - 1].peer, (size_t)taken_buf[taken - 1].peer_len);
+    k->peer_len = taken_buf[taken - 1].peer_len;
+  }
+  jdl_return_bytes_copy(c, buf, used);
+}
 
 void vm_net_write(jdlo_ctx* c) {
   jello_process* p;

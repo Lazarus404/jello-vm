@@ -365,6 +365,7 @@ void vm_net_tcp_connect(struct jdlo_ctx* c);
 void vm_net_tcp_connect_from(struct jdlo_ctx* c);
 void vm_net_read(struct jdlo_ctx* c);
 void vm_net_receive_from(struct jdlo_ctx* c);
+void vm_net_receive_many(struct jdlo_ctx* c);
 void vm_net_write(struct jdlo_ctx* c);
 void vm_net_send_to(struct jdlo_ctx* c);
 void vm_net_send_to_address(struct jdlo_ctx* c);
