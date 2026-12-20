@@ -106,12 +106,23 @@ static inline int jello_sock_open(int family, int type) {
 #endif
 }
 
-/** Whether a read of FD would find data, an end or an error now, without waiting for any. */
+/** Whether a read of FD would find data, an end or an error now, without waiting for any.
+ *
+ * On macOS a zero-timeout poll() of an empty socket is far slower than a peek, which leaves the
+ * socket's data and pending error in place there, so a socket is peeked first and what a peek
+ * cannot answer is left to poll(). Elsewhere a peek may clear a pending error that poll() leaves.
+ */
 static inline int jello_sock_readable(int fd) {
 #ifdef _WIN32
   WSAPOLLFD p = {JELLO_SOCKET(fd), POLLRDNORM, 0};
   return WSAPoll(&p, 1, 0) > 0;
 #else
+#ifdef __APPLE__
+  char byte;
+  ssize_t n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+  if(n >= 0) return 1;
+  if(errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+#endif
   struct pollfd p = {fd, POLLIN, 0};
   return poll(&p, 1, 0) > 0;
 #endif

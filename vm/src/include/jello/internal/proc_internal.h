@@ -157,9 +157,30 @@ typedef struct proc_poll_desc {
   uint8_t always;     /* Set for a descriptor the poller cannot watch, as it is always ready. */
   uint8_t ready;      /* What it became ready for, with no one waiting, since a wait last found
                        * it so. */
+  uint8_t queued;     /* Set while it is on its poll set's ready list; guarded by the set's `mu`. */
   int fd;             /* The descriptor it is the record of, while `open`. */
+  int32_t key;        /* What its poll set's waits report it by. */
   struct jello_process* waiters[2]; /* The process waiting to read, and to write. */
+  struct proc_pollset* set;         /* The poll set it belongs to, if any. */
+  /* Its places in the set's members and ready list, guarded by the set's `mu`. */
+  struct proc_poll_desc* member_prev;
+  struct proc_poll_desc* member_next;
+  struct proc_poll_desc* ready_prev;
+  struct proc_poll_desc* ready_next;
 } proc_poll_desc;
+
+/* A process's set of descriptors, each reported once for each time it becomes readable, so that
+ * one wait covers any number of them without registering each. Only its owner uses it. */
+typedef struct proc_pollset {
+  jdl_refs refs;
+  pthread_mutex_t mu; /* Guards the lists and `waiting`; taken after a member's `mu`, before the
+                       * owner's. */
+  struct jello_process* owner;
+  proc_poll_desc* members;
+  proc_poll_desc* ready_head; /* Readable since it was last reported, oldest first. */
+  proc_poll_desc* ready_tail;
+  uint8_t waiting; /* Set while its owner waits on it. */
+} proc_pollset;
 
 proc_poll_desc* proc_polls_find(proc_sched* s, int fd);
 proc_poll_desc* proc_polls_make(proc_sched* s, int fd);
@@ -359,11 +380,16 @@ void vm_net_peer_address(struct jdlo_ctx* c);
 void vm_net_address_host(struct jdlo_ctx* c);
 void vm_net_address_ip(struct jdlo_ctx* c);
 void vm_net_address_port(struct jdlo_ctx* c);
+void vm_net_address_of(struct jdlo_ctx* c);
 void vm_net_error(struct jdlo_ctx* c);
 void vm_net_error_text(struct jdlo_ctx* c);
 void vm_net_tls_start(struct jdlo_ctx* c);
 void vm_net_dtls_accept(struct jdlo_ctx* c);
 void vm_net_wait_any(struct jdlo_ctx* c);
+void vm_net_poll_new(struct jdlo_ctx* c);
+void vm_net_poll_add(struct jdlo_ctx* c);
+void vm_net_poll_remove(struct jdlo_ctx* c);
+void vm_net_poll_wait(struct jdlo_ctx* c);
 void vm_net_tls_handshake(struct jdlo_ctx* c);
 void vm_image_run(struct jdlo_ctx* c);
 int proc_on_main(const struct jello_vm* vm);
@@ -389,6 +415,16 @@ jello_trap_code proc_poll_wait(struct jello_vm* vm, int fd, uint32_t events, uin
 jello_trap_code proc_poll_wait_any(struct jello_vm* vm, const int* fds, uint32_t nfds,
                                    uint64_t deadline, uint32_t* index, uint32_t* ready);
 jello_trap_code proc_poll_close(struct jello_vm* vm, int fd);
+/* What proc_pollset_wait gives in place of a key, which is never negative: a message reached the
+ * inbox first, or the deadline passed. */
+enum { PROC_SET_MESSAGE = -1, PROC_SET_TIMEOUT = -2 };
+proc_pollset* proc_pollset_new(struct jello_vm* vm);
+void proc_pollset_free(proc_pollset* set);
+int proc_pollset_add(struct jello_vm* vm, proc_pollset* set, int fd, int32_t key);
+int proc_pollset_remove(struct jello_vm* vm, proc_pollset* set, int fd);
+jello_trap_code proc_pollset_wait(struct jello_vm* vm, proc_pollset* set, uint64_t deadline,
+                                  int32_t* key);
+void proc_poll_leave(struct proc_sched* s, int fd);
 jello_trap_code proc_call_blocking(struct jello_vm* vm, jdll_export_fn fn, jdlo_ctx* ctx);
 
 static inline void proc_call_quiescent(struct jello_vm* vm, jdll_export_fn fn, jdlo_ctx* ctx) {

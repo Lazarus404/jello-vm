@@ -1276,7 +1276,61 @@ jello_trap_code proc_call_blocking(jello_vm* vm, jdll_export_fn fn, jdlo_ctx* ct
   return native_end(p);
 }
 
+/** Puts @p d on its poll set's ready list, once until it is reported, and wakes the set's owner
+ * when it waits on the set. Called with @p d's `mu` held. */
+static void set_queue(proc_sched* s, proc_poll_desc* d) {
+  proc_pollset* set = d->set;
+  jello_process* owner = set->owner;
+  int queue = 0;
+  pthread_mutex_lock(&set->mu);
+  if(!d->queued) {
+    d->queued = 1;
+    d->ready_next = NULL;
+    d->ready_prev = set->ready_tail;
+    if(set->ready_tail) set->ready_tail->ready_next = d;
+    else set->ready_head = d;
+    set->ready_tail = d;
+    if(set->waiting) {
+      pthread_mutex_lock(&owner->mu);
+      owner->polled = PROC_FD_READ;
+      owner->polled_fd = d->fd;
+      queue = owner->parked == PROC_PARK_POLL && unpark(owner);
+      pthread_mutex_unlock(&owner->mu);
+    }
+  }
+  pthread_mutex_unlock(&set->mu);
+  if(queue) make_ready(s, owner);
+}
+
+/** Takes @p d off its set's ready list, if it is on it. Called with the set's `mu` held. */
+static void set_unready(proc_pollset* set, proc_poll_desc* d) {
+  if(!d->queued) return;
+  d->queued = 0;
+  if(d->ready_prev) d->ready_prev->ready_next = d->ready_next;
+  else set->ready_head = d->ready_next;
+  if(d->ready_next) d->ready_next->ready_prev = d->ready_prev;
+  else set->ready_tail = d->ready_prev;
+  d->ready_prev = d->ready_next = NULL;
+}
+
+/** Takes @p d out of its poll set, if it is in one. Called with @p d's `mu` held. */
+static void set_leave(proc_poll_desc* d) {
+  proc_pollset* set = d->set;
+  if(!set) return;
+  pthread_mutex_lock(&set->mu);
+  set_unready(set, d);
+  if(d->member_prev) d->member_prev->member_next = d->member_next;
+  else set->members = d->member_next;
+  if(d->member_next) d->member_next->member_prev = d->member_prev;
+  d->member_prev = d->member_next = NULL;
+  pthread_mutex_unlock(&set->mu);
+  d->set = NULL;
+}
+
 static void poll_signal(proc_sched* s, proc_poll_desc* d, uint32_t found) {
+  /* A member is reported whoever else waits on it: a spurious report costs one empty read, a
+   * lost edge leaves the descriptor unread. */
+  if(d->set && (found & (PROC_FD_READ | PROC_FD_CLOSED))) set_queue(s, d);
   for(uint32_t dir = 0; dir < 2; dir++) {
     jello_process* p = d->waiters[dir];
     uint32_t bit = 1u << dir;
@@ -1302,7 +1356,8 @@ static void poll_signal(proc_sched* s, proc_poll_desc* d, uint32_t found) {
 }
 
 static void poll_rearm(proc_sched* s, proc_poll_desc* d) {
-  uint32_t events = (d->waiters[0] ? PROC_FD_READ : 0u) | (d->waiters[1] ? PROC_FD_WRITE : 0u);
+  uint32_t events =
+      (d->waiters[0] || d->set ? PROC_FD_READ : 0u) | (d->waiters[1] ? PROC_FD_WRITE : 0u);
   if(!d->always) proc_poller_rearm(&s->poller, d->fd, d, events);
 }
 
@@ -1317,6 +1372,7 @@ void proc_poll_ready(proc_sched* s, proc_poll_event e) {
 }
 
 static void poll_unwatch(proc_sched* s, proc_poll_desc* d, int fd) {
+  set_leave(d);
   if(!d->always) proc_poller_unwatch(&s->poller, fd);
   poll_signal(s, d, PROC_FD_CLOSED);
   d->open = 0;
@@ -1371,6 +1427,15 @@ jello_trap_code proc_poll_wait(jello_vm* vm, int fd, uint32_t events, uint64_t d
       *ready = PROC_FD_MESSAGE;
       return JELLO_TRAP_NONE;
     }
+  }
+  if(expired(deadline)) { /* A read that may not wait, as in draining, ends here. */
+    pthread_mutex_unlock(&d->mu);
+    if(inbox) {
+      pthread_mutex_lock(&p->mu);
+      p->poll_inbox = 0;
+      pthread_mutex_unlock(&p->mu);
+    }
+    return JELLO_TRAP_NONE;
   }
   p->polled = 0;
   for(uint32_t dir = 0; dir < 2; dir++)
@@ -1509,6 +1574,123 @@ jello_trap_code proc_poll_close(jello_vm* vm, int fd) {
   if(open) poll_unwatch(s, d, fd);
   pthread_mutex_unlock(&d->mu);
   return open ? JELLO_TRAP_NONE : JELLO_TRAP_TYPE_MISMATCH;
+}
+
+proc_pollset* proc_pollset_new(jello_vm* vm) {
+  proc_pollset* set = (proc_pollset*)calloc(1, sizeof *set);
+  if(!set) return NULL;
+  if(pthread_mutex_init(&set->mu, NULL) != 0) {
+    free(set);
+    return NULL;
+  }
+  set->refs = 1;
+  set->owner = running(vm);
+  proc_retain(set->owner); /* Kept, so that no later process at its address passes for it. */
+  return set;
+}
+
+/** Each member is taken out under its own `mu`, which is taken before the set's, so the set's
+ * is let go before each. */
+void proc_pollset_free(proc_pollset* set) {
+  for(;;) {
+    pthread_mutex_lock(&set->mu);
+    proc_poll_desc* d = set->members;
+    pthread_mutex_unlock(&set->mu);
+    if(!d) break;
+    pthread_mutex_lock(&d->mu);
+    if(d->set == set) set_leave(d);
+    pthread_mutex_unlock(&d->mu);
+  }
+  pthread_mutex_destroy(&set->mu);
+  proc_release(set->owner);
+  free(set);
+}
+
+/** A descriptor readable as it joins is reported at once, since an edge it had before may have
+ * been taken by another wait. */
+int proc_pollset_add(jello_vm* vm, proc_pollset* set, int fd, int32_t key) {
+  proc_sched* s = running(vm)->sched;
+  proc_poll_desc* d = proc_polls_find(s, fd);
+  if(!d) return 0;
+  pthread_mutex_lock(&d->mu);
+  int joined = d->open && !d->always && !d->set;
+  if(joined) {
+    d->set = set;
+    d->key = key;
+    pthread_mutex_lock(&set->mu);
+    d->member_prev = NULL;
+    d->member_next = set->members;
+    if(set->members) set->members->member_prev = d;
+    set->members = d;
+    pthread_mutex_unlock(&set->mu);
+    poll_rearm(s, d);
+    if(jello_sock_readable(fd)) set_queue(s, d);
+  }
+  pthread_mutex_unlock(&d->mu);
+  return joined;
+}
+
+/** Takes @p fd out of @p only, or with NULL out of whichever set it is in; whether it was. */
+static int poll_leave(proc_sched* s, int fd, const proc_pollset* only) {
+  proc_poll_desc* d = proc_polls_find(s, fd);
+  if(!d) return 0;
+  pthread_mutex_lock(&d->mu);
+  int member = d->set && (!only || d->set == only);
+  if(member) set_leave(d);
+  pthread_mutex_unlock(&d->mu);
+  return member;
+}
+
+int proc_pollset_remove(jello_vm* vm, proc_pollset* set, int fd) {
+  return poll_leave(running(vm)->sched, fd, set);
+}
+
+void proc_poll_leave(proc_sched* s, int fd) { poll_leave(s, fd, NULL); }
+
+/** The oldest readable member is taken off the ready list, so it is reported again only after
+ * another edge: its reader reads until a read finds nothing. The edge is the reader's now, so a
+ * read that finds nothing does not find it stored and read again. */
+jello_trap_code proc_pollset_wait(jello_vm* vm, proc_pollset* set, uint64_t deadline,
+                                  int32_t* key) {
+  jello_process* p = running(vm);
+  proc_sched* s = p->sched;
+  for(;;) {
+    pthread_mutex_lock(&set->mu);
+    proc_poll_desc* d = set->ready_head;
+    if(d) {
+      set_unready(set, d);
+      *key = d->key;
+      pthread_mutex_unlock(&set->mu);
+      pthread_mutex_lock(&d->mu);
+      if(d->set == set) d->ready &= (uint8_t)~PROC_FD_READ;
+      pthread_mutex_unlock(&d->mu);
+      return JELLO_TRAP_NONE;
+    }
+    pthread_mutex_lock(&p->mu);
+    int message = p->inbox_len != 0;
+    int late = !message && expired(deadline);
+    if(!message && !late) {
+      p->polled = 0;
+      p->poll_inbox = 1;
+      set->waiting = 1;
+    }
+    pthread_mutex_unlock(&p->mu);
+    pthread_mutex_unlock(&set->mu);
+    if(message || late) {
+      *key = message ? PROC_SET_MESSAGE : PROC_SET_TIMEOUT;
+      return JELLO_TRAP_NONE;
+    }
+    atomic_fetch_add(&s->outside, 1);
+    jello_trap_code trap = park_until(s, vm, PROC_PARK_POLL, deadline);
+    atomic_fetch_sub(&s->outside, 1);
+    pthread_mutex_lock(&set->mu);
+    set->waiting = 0;
+    pthread_mutex_lock(&p->mu);
+    p->poll_inbox = 0;
+    pthread_mutex_unlock(&p->mu);
+    pthread_mutex_unlock(&set->mu);
+    if(trap) return trap;
+  }
 }
 
 void proc_wait_all(jello_vm* vm) {

@@ -159,6 +159,7 @@ static void free_socket(void* payload) {
   jello_process* owner = k->owner;
   if(owner) disown(k);
   pthread_mutex_unlock(&net_lock);
+  if(owner && k->fd >= 0) proc_poll_leave(owner->sched, k->fd);
   if(k->tls) k->tls_ops->close(k->tls, 0);
   if(k->fd >= 0) jello_sock_close(k->fd);
   if(owner) proc_release(owner);
@@ -198,6 +199,8 @@ void proc_sockets_pack(const jello_vm* vm, struct proc_socket_list** list) {
     l->at[kept++] = k;
   }
   pthread_mutex_unlock(&net_lock);
+  /* A socket leaves the sender's poll set as it leaves the sender. */
+  for(uint32_t i = 0; i < kept; i++) proc_poll_leave(from->sched, l->at[i]->fd);
   for(uint32_t i = 0; i < kept; i++) proc_release(from);
   l->len = kept;
   if(!kept) {
@@ -266,6 +269,11 @@ void proc_sockets_end(jello_process* p) {
 
 static void failed(jdlo_ctx* c, int32_t err) { c->vm->net_error = err; }
 
+/* Whether P may read K: P owns it, it is open, and it is not a send-only copy. */
+static int readable_by(const proc_socket* k, const jello_process* p) {
+  return owner_of(k) == p && k->fd >= 0 && !k->sender;
+}
+
 /* The descriptor of argument 0, when this process owns that socket; a send-only duplicate counts
  * only when SENDING. */
 static int arg_fd_of(jdlo_ctx* c, jello_process** p, proc_socket** k, int sending) {
@@ -311,7 +319,7 @@ void vm_net_wait_any(jdlo_ctx* c) {
     proc_socket* k = h && h->h.kind == JELLO_OBJ_HANDLE && h->cls == &proc_socket_class
                          ? (proc_socket*)h->payload
                          : NULL;
-    if(!k || owner_of(k) != p || k->fd < 0 || k->sender) {
+    if(!k || !readable_by(k, p)) {
       free(fds);
       jdl_fail(c, "net_wait_any source is closed");
       return;
@@ -329,6 +337,77 @@ void vm_net_wait_any(jdlo_ctx* c) {
   free(fds);
   if(trap) proc_trap(c, trap);
   else jdl_return_i32(c, ready & PROC_FD_MESSAGE ? -1 : ready ? (int32_t)index : -2);
+}
+
+static void free_pollset(void* payload) {
+  if(jdl_release(payload)) proc_pollset_free((proc_pollset*)payload);
+}
+
+static const jello_jdll_handle_class proc_pollset_class = {"poll", free_pollset, jdl_retain};
+
+/* Argument 0 as the caller's own poll set; NULL, having failed, otherwise. */
+static proc_pollset* arg_pollset(jdlo_ctx* c, jello_process** p) {
+  *p = proc_self_or_fail(c);
+  proc_pollset* set = *p ? (proc_pollset*)proc_arg_handle(c, 0, &proc_pollset_class) : NULL;
+  if(set && set->owner != *p) {
+    jdl_fail(c, "net_poll: the poll set is another process's");
+    return NULL;
+  }
+  return set;
+}
+
+/* The descriptor of argument 1, a socket of P's that may be in a poll set: neither a send-only
+ * copy nor secured, since a TLS session can hold data its socket no longer reports; -1, having
+ * failed, otherwise. */
+static int member_fd(jdlo_ctx* c, jello_process* p) {
+  proc_socket* k = (proc_socket*)proc_arg_handle(c, 1, &proc_socket_class);
+  if(!k) return -1;
+  if(!readable_by(k, p) || k->tls) {
+    jdl_fail(c, "net_poll: the socket is closed, secured, a send-only copy or another process's");
+    return -1;
+  }
+  return k->fd;
+}
+
+void vm_net_poll_new(jdlo_ctx* c) {
+  if(!proc_self_or_fail(c)) return;
+  proc_pollset* set = proc_pollset_new(c->vm);
+  if(set) jdl_return_handle(c, &proc_pollset_class, set, (uint32_t)sizeof *set);
+  else jdl_fail(c, "out of memory");
+}
+
+/* Adds the socket under argument 2, the key the set's waits report it by. */
+void vm_net_poll_add(jdlo_ctx* c) {
+  jello_process* p;
+  proc_pollset* set = arg_pollset(c, &p);
+  int fd = set ? member_fd(c, p) : -1;
+  int32_t key = jdl_arg_i32(c, 2);
+  if(fd < 0) return;
+  if(key < 0) jdl_fail(c, "net_poll_add: a key is never negative");
+  else if(proc_pollset_add(c->vm, set, fd, key)) jdl_return_bool(c, 1);
+  else jdl_fail(c, "net_poll_add: the socket is in a poll set already, or cannot join one");
+}
+
+/* A closed or secured socket has left every set already, so taking it out is false rather than a
+ * misuse. */
+void vm_net_poll_remove(jdlo_ctx* c) {
+  jello_process* p;
+  proc_pollset* set = arg_pollset(c, &p);
+  proc_socket* k = set ? (proc_socket*)proc_arg_handle(c, 1, &proc_socket_class) : NULL;
+  if(k && (k->fd < 0 || k->tls)) jdl_return_bool(c, 0);
+  else if(k && member_fd(c, p) >= 0) jdl_return_bool(c, proc_pollset_remove(c->vm, set, k->fd));
+}
+
+/* Returns the key of a readable socket, -1 when a message reached the inbox first, or -2 when
+ * argument 1's milliseconds passed first. */
+void vm_net_poll_wait(jdlo_ctx* c) {
+  jello_process* p;
+  proc_pollset* set = arg_pollset(c, &p);
+  if(!set) return;
+  int32_t key;
+  jello_trap_code trap = proc_pollset_wait(c->vm, set, proc_deadline(jdl_arg_i32(c, 1)), &key);
+  if(trap) proc_trap(c, trap);
+  else jdl_return_i32(c, key);
 }
 
 static int watch_fd(jello_vm* vm, int fd, int stream) {
@@ -455,22 +534,35 @@ static void addrs_free(net_addrs* a) {
   if(a->list != &a->one) freeaddrinfo(a->list);
 }
 
+/* Completes ADDRESS, zeroed with its host in place, with FAMILY and PORT as a received one has
+ * them, the length byte included where there is one; returns its length. */
+static socklen_t fill_address(struct sockaddr_storage* address, int family, int32_t port) {
+  socklen_t len;
+  if(family == AF_INET) {
+    struct sockaddr_in* in = (struct sockaddr_in*)address;
+    in->sin_family = AF_INET;
+    in->sin_port = htons((uint16_t)port);
+    len = (socklen_t)sizeof *in;
+  } else {
+    struct sockaddr_in6* in6 = (struct sockaddr_in6*)address;
+    in6->sin6_family = AF_INET6;
+    in6->sin6_port = htons((uint16_t)port);
+    len = (socklen_t)sizeof *in6;
+  }
+#ifdef SIN6_LEN
+  address->ss_len = (uint8_t)len;
+#endif
+  return len;
+}
+
 static int numeric(net_addrs* a, const char* host, int32_t port, int type) {
   memset(&a->addr, 0, sizeof a->addr);
   memset(&a->one, 0, sizeof a->one);
-  struct sockaddr_in* v4 = (struct sockaddr_in*)&a->addr;
-  struct sockaddr_in6* v6 = (struct sockaddr_in6*)&a->addr;
-  if(inet_pton(AF_INET, host, &v4->sin_addr) == 1) {
-    v4->sin_family = AF_INET;
-    v4->sin_port = htons((uint16_t)port);
-    a->one.ai_addrlen = sizeof *v4;
-  } else if(inet_pton(AF_INET6, host, &v6->sin6_addr) == 1) {
-    v6->sin6_family = AF_INET6;
-    v6->sin6_port = htons((uint16_t)port);
-    a->one.ai_addrlen = sizeof *v6;
-  } else {
-    return 0;
-  }
+  if(inet_pton(AF_INET, host, &((struct sockaddr_in*)&a->addr)->sin_addr) == 1)
+    a->one.ai_addrlen = fill_address(&a->addr, AF_INET, port);
+  else if(inet_pton(AF_INET6, host, &((struct sockaddr_in6*)&a->addr)->sin6_addr) == 1)
+    a->one.ai_addrlen = fill_address(&a->addr, AF_INET6, port);
+  else return 0;
   a->one.ai_family = a->addr.ss_family;
   a->one.ai_socktype = type;
   a->one.ai_addr = (struct sockaddr*)&a->addr;
@@ -1211,6 +1303,7 @@ void vm_net_tls_start(jdlo_ctx* c) {
     k->datagram = type == SOCK_DGRAM;
     k->tls = tls->open(config, fd, jdl_arg_bytes_data(c, 2), jdl_arg_bytes_len(c, 2), &err);
     if(!k->tls) failed(c, err);
+    else proc_poll_leave(p->sched, fd); /* A session can hold data its socket no longer reports. */
     done = shake(c, p, k, fd, jdl_arg_i32(c, 3));
   }
   if(!c->failed) jdl_return_bool(c, done);
@@ -1474,6 +1567,27 @@ void vm_net_address_port(jdlo_ctx* c) {
     return;
   }
   jdl_return_i32(c, port_of(&address));
+}
+
+/* The socket address of IP, 4 or 16 bytes, and PORT, byte for byte as one received from them;
+ * empty, having failed, for any other IP or a port outside 0 to 65535. */
+void vm_net_address_of(jdlo_ctx* c) {
+  const uint8_t* ip = jdl_arg_bytes_data(c, 0);
+  uint32_t len = jdl_arg_bytes_len(c, 0);
+  int32_t port = jdl_arg_i32(c, 1);
+  struct sockaddr_storage address;
+  memset(&address, 0, sizeof address);
+  socklen_t address_len = 0;
+  if(port < 0 || port > 65535 || (len != 4 && len != 16)) {
+    failed(c, EINVAL);
+  } else if(len == 4) {
+    memcpy(&((struct sockaddr_in*)&address)->sin_addr, ip, 4);
+    address_len = fill_address(&address, AF_INET, port);
+  } else {
+    memcpy(&((struct sockaddr_in6*)&address)->sin6_addr, ip, 16);
+    address_len = fill_address(&address, AF_INET6, port);
+  }
+  jdl_return_bytes_copy(c, (const uint8_t*)&address, (uint32_t)address_len);
 }
 
 void vm_net_error(jdlo_ctx* c) { jdl_return_i32(c, c->vm->net_error); }
