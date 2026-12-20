@@ -129,6 +129,7 @@ void std_quote(jdlo_ctx* c);
 void std_bytes_u8(jdlo_ctx* c);
 void std_bytes_xor(jdlo_ctx* c);
 void std_bytes_crc32(jdlo_ctx* c);
+void std_bytes_crc32_range(jdlo_ctx* c);
 void std_bytes_hex(jdlo_ctx* c);
 void std_bytes_from_hex(jdlo_ctx* c);
 void std_bytes_base64(jdlo_ctx* c);

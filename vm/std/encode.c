@@ -96,14 +96,30 @@ void std_bytes_xor(jdlo_ctx* c) {
   return_owned(c, out, len);
 }
 
-void std_bytes_crc32(jdlo_ctx* c) {
-  const uint8_t* data = jdl_arg_bytes_data(c, 0);
-  uint32_t len = jdl_arg_bytes_len(c, 0);
-  uint32_t crc = UINT32_MAX;
-  for(uint32_t i = 0; i < len; i++) crc = (crc >> 8) ^ CRC32[(crc ^ data[i]) & 0xffu];
-  jdl_return_i32(c, (int32_t)~crc);
+/* The CRC-32 of data[start..end), continuing crc, the CRC-32 of the bytes before them. */
+static uint32_t crc32_of(const uint8_t* data, uint32_t start, uint32_t end, uint32_t crc) {
+  crc = ~crc;
+  for(uint32_t i = start; i < end; i++) crc = (crc >> 8) ^ CRC32[(crc ^ data[i]) & 0xffu];
+  return ~crc;
 }
 
+void std_bytes_crc32(jdlo_ctx* c) {
+  jdl_return_i32(c, (int32_t)crc32_of(jdl_arg_bytes_data(c, 0), 0, jdl_arg_bytes_len(c, 0), 0));
+}
+
+/* The CRC-32 of the bytes from start up to end, continuing previous: the CRC-32 of the bytes
+ * before them, or 0 for none. */
+void std_bytes_crc32_range(jdlo_ctx* c) {
+  int32_t start = jdl_arg_i32(c, 1);
+  int32_t end = jdl_arg_i32(c, 2);
+  if(start < 0 || end < start || (uint32_t)end > jdl_arg_bytes_len(c, 0)) {
+    jdl_fail(c, "index out of range");
+    return;
+  }
+  uint32_t crc = crc32_of(jdl_arg_bytes_data(c, 0), (uint32_t)start, (uint32_t)end,
+                          (uint32_t)jdl_arg_i32(c, 3));
+  jdl_return_i32(c, (int32_t)crc);
+}
 void std_bytes_hex(jdlo_ctx* c) {
   const uint8_t* s = jdl_arg_bytes_data(c, 0);
   uint32_t len = jdl_arg_bytes_len(c, 0);
