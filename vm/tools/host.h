@@ -25,6 +25,7 @@ typedef struct jello_host_options {
   int require_jit;  /**< With `jit`; compile every function first, and fail if one cannot be. */
   int jit_report;   /**< With `jit`; report on stderr what the JIT compiled. */
   int raw_bytes;    /**< Print a Bytes result as is, without a newline. */
+  int load_only;    /**< Load the module, opening its libraries, and stop without running it. */
 } jello_host_options;
 
 int jello_host_run(const jello_host_options* options, const char* name, const uint8_t* data,

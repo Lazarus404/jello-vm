@@ -6,7 +6,8 @@
  *
  *   jello [--no-jit | --require-jit] [--jit-report] [--schedulers <n>] [--jdll-path <dirs>]
  *         <program.jlo> [args...]
- *   jello --boot [--bundle] [--jdll-path <dirs>] [-o <executable>] <program.jlo>
+ *   jello --boot [--bundle] [--sealed] [--jdll-path <dirs>] [-o <executable>] <program.jlo>
+ *   jello --check-boot <executable>
  *   jello --jit-available
  *   jello --version
  *
@@ -21,7 +22,10 @@
  * looks. `--boot` writes a boot image (boot.h): this VM carrying the program, by default at its
  * path less `.jlo`; with `--bundle`, the `.jdll`s it uses go into `jdll/` beside it. A boot image
  * runs its program with all its arguments, as `jello` would run it, naming itself in messages by
- * the name it was run as, and looks for `.jdll`s first beside itself, as for a `.jlo`. */
+ * the name it was run as, and looks for `.jdll`s first beside itself, as for a `.jlo`. One made
+ * `--sealed` looks only there, and bundles only the libraries of the `--jdll-path` directories
+ * and this VM's own. `--check-boot` loads a boot image's program as the image would, opening its
+ * libraries, without running it, and exits 0, or 1 with the load error. */
 #include <jello/internal.h>
 #include <jello/internal/platform.h>
 #include "boot.h"
@@ -37,7 +41,9 @@ static int usage(FILE* out, int status) {
   fputs("usage: jello [--no-jit | --require-jit] [--jit-report] [--schedulers <n>] [--jdll-path "
         "<dirs>]\n"
         "             <program.jlo> [args...]\n"
-        "       jello --boot [--bundle] [--jdll-path <dirs>] [-o <executable>] <program.jlo>\n"
+        "       jello --boot [--bundle] [--sealed] [--jdll-path <dirs>] [-o <executable>]\n"
+        "             <program.jlo>\n"
+        "       jello --check-boot <executable>\n"
         "       jello --jit-available\n"
         "       jello --version\n",
         out);
@@ -57,6 +63,25 @@ static uint8_t* read_file(const char* path, size_t* size) {
   return data;
 }
 
+/** Loads the program boot image `image` carries, as the image would, opening its libraries, and
+ * runs nothing.
+ * @return 0, or 1 with the load error */
+static int check_boot(const char* image) {
+  uint8_t* data = NULL;
+  size_t size = 0;
+  int kind = jello_boot_probe(image, &data, &size), status = 1;
+  if(kind == JELLO_BOOT_NONE) fprintf(stderr, "jello: %s is not a boot image\n", image);
+  else if(!jello_jdll_search_beside(image, NULL))
+    fprintf(stderr, "jello: %s: path too long\n", image);
+  else {
+    if(kind == JELLO_BOOT_SEALED) jello_jdll_seal(0);
+    jello_host_options options = {.tool = "jello", .load_only = 1};
+    status = jello_host_run(&options, image, data, size, 0, NULL);
+  }
+  free(data);
+  return status;
+}
+
 int main(int argc, char** argv) {
   jello_host_start();
   /* A boot image runs the program it carries, every argument the program's. */
@@ -64,7 +89,8 @@ int main(int argc, char** argv) {
   int found_self = jello_executable_path(self);
   uint8_t* carried = NULL;
   size_t carried_size = 0;
-  if(found_self && jello_boot_probe(self, &carried, &carried_size)) {
+  int kind = found_self ? jello_boot_probe(self, &carried, &carried_size) : JELLO_BOOT_NONE;
+  if(kind != JELLO_BOOT_NONE) {
     /* Named as on the command line, less its directory and any `.exe`. */
     const char* slash = jello_last_slash(argv[0]);
     char name[256];
@@ -75,18 +101,21 @@ int main(int argc, char** argv) {
       name[length - suffix] = '\0';
 #endif
     jello_jdll_search_beside(self, NULL);
+    if(kind == JELLO_BOOT_SEALED) jello_jdll_seal(0);
     jello_host_options options = {.tool = name, .jit = 1};
     int status = jello_host_run(&options, name, carried, carried_size, argc - 1,
                                 (const char* const*)argv + 1);
     free(carried);
     return status;
   }
-  int booting = argc > 1 && strcmp(argv[1], "--boot") == 0, bundle = 0;
+  if(argc == 3 && strcmp(argv[1], "--check-boot") == 0) return check_boot(argv[2]);
+  int booting = argc > 1 && strcmp(argv[1], "--boot") == 0, bundle = 0, sealed = 0;
   const char *path = NULL, *out = NULL, *dirs = NULL;
   int jit = 1, require_jit = 0, jit_report = 0, i = 1 + booting;
   for(; i < argc && !path; i++) {
     if(strcmp(argv[i], "--jdll-path") == 0 && i + 1 < argc) dirs = argv[++i];
     else if(booting && strcmp(argv[i], "--bundle") == 0) bundle = 1;
+    else if(booting && strcmp(argv[i], "--sealed") == 0) sealed = 1;
     else if(booting && strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
     else if(booting) {
       if(argv[i][0] == '-') return usage(stderr, 2);
@@ -130,10 +159,13 @@ int main(int argc, char** argv) {
     perror("jello");
     return 1;
   }
-  if(!jello_jdll_search_beside(path, dirs)) {
+  /* A sealed image takes only the libraries it is told to, and this VM's own, never a copy left
+   * beside the program or where it is made. */
+  if(!jello_jdll_search_beside(booting && sealed ? NULL : path, dirs)) {
     fprintf(stderr, "jello: %s: path too long\n", path);
     return 1;
   }
+  if(booting && sealed) jello_jdll_seal(1);
 
   size_t size = 0;
   uint8_t* data = read_file(path, &size);
@@ -149,7 +181,7 @@ int main(int argc, char** argv) {
     jello_bc_result loaded = jello_bc_read(data, size, &m);
     if(loaded.err) fprintf(stderr, "jello: %s: %s (offset %zu)\n", path, loaded.msg, loaded.offset);
     else if(!found_self) fputs("jello: cannot find its own executable\n", stderr);
-    else if(jello_boot_create(self, data, size, out, error, sizeof error) != 0 ||
+    else if(jello_boot_create(self, data, size, sealed, out, error, sizeof error) != 0 ||
             (bundle && jello_boot_bundle(m, out, error, sizeof error) != 0))
       fprintf(stderr, "jello: %s\n", error);
     else status = 0;

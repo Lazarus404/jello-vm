@@ -2,10 +2,12 @@
 // Copyright (c) Jahred Love. All rights reserved.
 
 /** @file
- * jlo_tool's init and get-deps commands; create a project and fetch its dependencies into
- * packages/, pinned by jello.lock. */
+ * jlo_tool's init, get-deps and install-package commands; create a project, fetch its
+ * dependencies into the package store, linked from packages/ and pinned by jello.lock, and install
+ * a package from a directory into the store. */
 
 #include "deps.h"
+#include "project.h"
 
 #include <jello/internal/platform.h>
 
@@ -22,557 +24,10 @@
 #ifdef _WIN32
 #include <winioctl.h>
 #else
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 #define LOCK_VERSION 2
-
-typedef struct text {
-  char* data;
-  size_t len, cap;
-} text;
-
-static void* xrealloc(void* p, size_t n) {
-  void* q = realloc(p, n ? n : 1);
-  if(!q) {
-    fputs("jlo_tool: out of memory\n", stderr);
-    exit(1);
-  }
-  return q;
-}
-
-static char* xstrdup(const char* s) {
-  size_t n = strlen(s) + 1;
-  return memcpy(xrealloc(NULL, n), s, n);
-}
-
-static void text_add(text* t, const char* s, size_t n) {
-  if(t->len + n + 1 > t->cap) {
-    t->cap = (t->len + n + 1) * 2;
-    t->data = xrealloc(t->data, t->cap);
-  }
-  memcpy(t->data + t->len, s, n);
-  t->len += n;
-  t->data[t->len] = '\0';
-}
-
-static void text_puts(text* t, const char* s) { text_add(t, s, strlen(s)); }
-
-static char* vformat(const char* format, va_list ap) {
-  va_list again;
-  va_copy(again, ap);
-  int n = vsnprintf(NULL, 0, format, ap);
-  if(n < 0) {
-    fputs("jlo_tool: cannot format text\n", stderr);
-    exit(1);
-  }
-  char* s = xrealloc(NULL, (size_t)n + 1);
-  vsnprintf(s, (size_t)n + 1, format, again);
-  va_end(again);
-  return s;
-}
-
-static void text_printf(text* t, const char* format, ...) {
-  va_list ap;
-  va_start(ap, format);
-  char* s = vformat(format, ap);
-  va_end(ap);
-  text_puts(t, s);
-  free(s);
-}
-
-static char* path_of(const char* format, ...) {
-  va_list ap;
-  va_start(ap, format);
-  char* s = vformat(format, ap);
-  va_end(ap);
-  return s;
-}
-
-static char* read_file(const char* path, size_t* len) {
-  FILE* f = fopen(path, "rb");
-  if(!f) return NULL;
-  text t = {0};
-  char buf[65536];
-  size_t n;
-  while((n = fread(buf, 1, sizeof buf, f)) > 0) text_add(&t, buf, n);
-  int failed = ferror(f);
-  fclose(f);
-  if(failed) {
-    free(t.data);
-    errno = EIO;
-    return NULL;
-  }
-  if(!t.data) text_add(&t, "", 0);
-  if(len) *len = t.len;
-  return t.data;
-}
-
-static int write_file(const char* path, const char* data, size_t len) {
-  FILE* f = fopen(path, "wb");
-  if(!f) {
-    fprintf(stderr, "jlo_tool: cannot write %s: %s\n", path, strerror(errno));
-    return 0;
-  }
-  int ok = fwrite(data, 1, len, f) == len;
-  ok = (fclose(f) == 0) && ok;
-  if(!ok) fprintf(stderr, "jlo_tool: cannot write %s\n", path);
-  return ok;
-}
-
-static int is_file(const char* path) {
-  struct stat st;
-  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
-}
-
-
-typedef enum json_kind {
-  JSON_NULL,
-  JSON_BOOL,
-  JSON_NUMBER,
-  JSON_STRING,
-  JSON_ARRAY,
-  JSON_OBJECT
-} json_kind;
-
-typedef struct json {
-  json_kind kind;
-  char* string; /**< A string's value, a number's text, "true" or "false". */
-  size_t count;
-  char** keys; /**< An object's keys, parallel to `items`; NULL for an array. */
-  struct json** items;
-} json;
-
-typedef struct json_parser {
-  const char* s;
-  size_t len, at;
-  const char* error;
-} json_parser;
-
-static void json_free(json* j) {
-  if(!j) return;
-  for(size_t i = 0; i < j->count; i++) {
-    if(j->keys) free(j->keys[i]);
-    json_free(j->items[i]);
-  }
-  free(j->keys);
-  free(j->items);
-  free(j->string);
-  free(j);
-}
-
-static void json_space(json_parser* p) {
-  while(p->at < p->len && strchr(" \t\r\n", p->s[p->at])) p->at++;
-}
-
-static char* json_string(json_parser* p) {
-  if(p->at >= p->len || p->s[p->at] != '"') {
-    p->error = "expected a string";
-    return NULL;
-  }
-  p->at++;
-  text t = {0};
-  text_add(&t, "", 0);
-  while(p->at < p->len && p->s[p->at] != '"') {
-    unsigned char c = (unsigned char)p->s[p->at++];
-    if(c < 0x20) {
-      p->error = "control character in a string";
-      free(t.data);
-      return NULL;
-    }
-    if(c != '\\') {
-      char ch = (char)c;
-      text_add(&t, &ch, 1);
-      continue;
-    }
-    if(p->at >= p->len) break;
-    char e = p->s[p->at++];
-    const char* plain = strchr("\"\\/bfnrt", e);
-    if(plain && e != '\0') {
-      char ch = "\"\\/\b\f\n\r\t"[plain - "\"\\/bfnrt"];
-      text_add(&t, &ch, 1);
-      continue;
-    }
-    if(e != 'u' || p->at + 4 > p->len) {
-      p->error = "bad escape in a string";
-      free(t.data);
-      return NULL;
-    }
-    unsigned code = 0;
-    for(int k = 0; k < 4; k++) {
-      char h = p->s[p->at++];
-      unsigned v = h >= '0' && h <= '9'   ? (unsigned)(h - '0')
-                   : h >= 'a' && h <= 'f' ? (unsigned)(h - 'a' + 10)
-                   : h >= 'A' && h <= 'F' ? (unsigned)(h - 'A' + 10)
-                                          : 16u;
-      if(v == 16) {
-        p->error = "bad \\u escape in a string";
-        free(t.data);
-        return NULL;
-      }
-      code = code * 16 + v;
-    }
-    // Surrogates are not paired here; manifests are ASCII in practice.
-    char out[3];
-    size_t n;
-    if(code < 0x80) {
-      out[0] = (char)code;
-      n = 1;
-    } else if(code < 0x800) {
-      out[0] = (char)(0xC0 | (code >> 6));
-      out[1] = (char)(0x80 | (code & 0x3F));
-      n = 2;
-    } else {
-      out[0] = (char)(0xE0 | (code >> 12));
-      out[1] = (char)(0x80 | ((code >> 6) & 0x3F));
-      out[2] = (char)(0x80 | (code & 0x3F));
-      n = 3;
-    }
-    text_add(&t, out, n);
-  }
-  if(p->at >= p->len) {
-    p->error = "unterminated string";
-    free(t.data);
-    return NULL;
-  }
-  p->at++;
-  return t.data;
-}
-
-static json* json_new(json_kind kind) {
-  json* j = xrealloc(NULL, sizeof *j);
-  memset(j, 0, sizeof *j);
-  j->kind = kind;
-  return j;
-}
-
-static void json_push(json* j, char* key, json* item) {
-  j->items = xrealloc(j->items, (j->count + 1) * sizeof *j->items);
-  if(j->kind == JSON_OBJECT) j->keys = xrealloc(j->keys, (j->count + 1) * sizeof *j->keys);
-  if(key) j->keys[j->count] = key;
-  j->items[j->count++] = item;
-}
-
-static json* json_value(json_parser* p, int depth) {
-  json_space(p);
-  if(depth > 64) {
-    p->error = "nested too deeply";
-    return NULL;
-  }
-  if(p->at >= p->len) {
-    p->error = "unexpected end";
-    return NULL;
-  }
-  char c = p->s[p->at];
-  if(c == '{' || c == '[') {
-    p->at++;
-    json* j = json_new(c == '{' ? JSON_OBJECT : JSON_ARRAY);
-    char close = c == '{' ? '}' : ']';
-    json_space(p);
-    if(p->at < p->len && p->s[p->at] == close) {
-      p->at++;
-      return j;
-    }
-    for(;;) {
-      char* key = NULL;
-      json_space(p);
-      if(j->kind == JSON_OBJECT) {
-        if(!(key = json_string(p))) break;
-        json_space(p);
-        if(p->at >= p->len || p->s[p->at] != ':') {
-          p->error = "expected ':'";
-          free(key);
-          break;
-        }
-        p->at++;
-      }
-      json* item = json_value(p, depth + 1);
-      if(!item) {
-        free(key);
-        break;
-      }
-      json_push(j, key, item);
-      json_space(p);
-      if(p->at < p->len && p->s[p->at] == ',') {
-        p->at++;
-        continue;
-      }
-      if(p->at < p->len && p->s[p->at] == close) {
-        p->at++;
-        return j;
-      }
-      p->error = close == '}' ? "expected ',' or '}'" : "expected ',' or ']'";
-      break;
-    }
-    json_free(j);
-    return NULL;
-  }
-  if(c == '"') {
-    char* s = json_string(p);
-    if(!s) return NULL;
-    json* j = json_new(JSON_STRING);
-    j->string = s;
-    return j;
-  }
-  static const char* const WORDS[] = {"null", "true", "false"};
-  for(size_t w = 0; w < 3; w++) {
-    size_t n = strlen(WORDS[w]);
-    if(p->len - p->at >= n && memcmp(p->s + p->at, WORDS[w], n) == 0) {
-      p->at += n;
-      json* j = json_new(w == 0 ? JSON_NULL : JSON_BOOL);
-      if(w) j->string = xstrdup(WORDS[w]);
-      return j;
-    }
-  }
-  size_t start = p->at;
-  while(p->at < p->len && strchr("+-0123456789.eE", p->s[p->at])) p->at++;
-  if(p->at == start) {
-    p->error = "unexpected character";
-    return NULL;
-  }
-  json* j = json_new(JSON_NUMBER);
-  j->string = xrealloc(NULL, p->at - start + 1);
-  memcpy(j->string, p->s + start, p->at - start);
-  j->string[p->at - start] = '\0';
-  return j;
-}
-
-static json* json_parse(const char* path, int loud) {
-  size_t len;
-  char* s = read_file(path, &len);
-  if(!s) {
-    if(loud) fprintf(stderr, "jlo_tool: cannot read %s: %s\n", path, strerror(errno));
-    return NULL;
-  }
-  json_parser p = {s, len, 0, NULL};
-  json* j = json_value(&p, 0);
-  json_space(&p);
-  if(j && p.at != p.len) {
-    p.error = "text after the value";
-    json_free(j);
-    j = NULL;
-  }
-  if(!j && loud)
-    fprintf(stderr, "jlo_tool: %s: invalid JSON at byte %zu: %s\n", path, p.at, p.error);
-  free(s);
-  return j;
-}
-
-static json* json_read(const char* path) { return json_parse(path, 1); }
-
-static json* json_get(const json* j, const char* key) {
-  if(!j || j->kind != JSON_OBJECT) return NULL;
-  for(size_t i = 0; i < j->count; i++)
-    if(strcmp(j->keys[i], key) == 0) return j->items[i];
-  return NULL;
-}
-
-static const char* json_string_at(const json* j, const char* key) {
-  const json* v = json_get(j, key);
-  return v && v->kind == JSON_STRING ? v->string : NULL;
-}
-
-static void json_quote(text* t, const char* s) {
-  text_puts(t, "\"");
-  for(; *s; s++) {
-    unsigned char c = (unsigned char)*s;
-    if(c == '"' || c == '\\') {
-      char e[2] = {'\\', (char)c};
-      text_add(t, e, 2);
-    } else if(c < 0x20) text_printf(t, "\\u%04x", c);
-    else text_add(t, s, 1);
-  }
-  text_puts(t, "\"");
-}
-
-// SHA-256, per FIPS 180-4.
-
-static const uint32_t SHA_K[64] = {
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-};
-
-static uint32_t rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
-
-static void sha256_block(uint32_t h[8], const unsigned char* b) {
-  uint32_t w[64];
-  for(int i = 0; i < 16; i++)
-    w[i] = (uint32_t)b[4 * i] << 24 | (uint32_t)b[4 * i + 1] << 16 | (uint32_t)b[4 * i + 2] << 8 |
-           b[4 * i + 3];
-  for(int i = 16; i < 64; i++) {
-    uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-    uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-  }
-  uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-  for(int i = 0; i < 64; i++) {
-    uint32_t t1 =
-        hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i] + w[i];
-    uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c));
-    hh = g;
-    g = f;
-    f = e;
-    e = d + t1;
-    d = c;
-    c = bb;
-    bb = a;
-    a = t1 + t2;
-  }
-  h[0] += a;
-  h[1] += bb;
-  h[2] += c;
-  h[3] += d;
-  h[4] += e;
-  h[5] += f;
-  h[6] += g;
-  h[7] += hh;
-}
-
-static void sha256_hex(const unsigned char* data, size_t len, char hex[65]) {
-  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  size_t i = 0;
-  for(; len - i >= 64; i += 64) sha256_block(h, data + i);
-  unsigned char tail[128] = {0};
-  size_t rest = len - i;
-  memcpy(tail, data + i, rest);
-  tail[rest] = 0x80;
-  size_t blocks = rest + 9 > 64 ? 2 : 1;
-  uint64_t bits = (uint64_t)len * 8;
-  for(int k = 0; k < 8; k++) tail[blocks * 64 - 1 - (size_t)k] = (unsigned char)(bits >> (8 * k));
-  for(size_t k = 0; k < blocks; k++) sha256_block(h, tail + 64 * k);
-  for(int k = 0; k < 8; k++) snprintf(hex + 8 * k, 9, "%08x", h[k]);
-}
-
-static int run(char* const argv[]) {
-#ifdef _WIN32
-  char program[PATH_MAX];
-  if(jello_find_program(argv[0], program, sizeof program) != 0) {
-    fprintf(stderr, "jlo_tool: cannot run %s: %s\n", argv[0], strerror(ENOENT));
-    return 0;
-  }
-  char* line = jello_command_line(argv);
-  STARTUPINFOA info;
-  PROCESS_INFORMATION made;
-  memset(&info, 0, sizeof info);
-  info.cb = sizeof info;
-  info.dwFlags = STARTF_USESTDHANDLES;
-  info.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-  info.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-  info.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-  BOOL started =
-      line && CreateProcessA(program, line, NULL, NULL, TRUE, 0, NULL, NULL, &info, &made);
-  free(line);
-  if(!started) {
-    fprintf(stderr, "jlo_tool: cannot run %s: error %lu\n", argv[0], (unsigned long)GetLastError());
-    return 0;
-  }
-  DWORD code = 1;
-  WaitForSingleObject(made.hProcess, INFINITE);
-  GetExitCodeProcess(made.hProcess, &code);
-  CloseHandle(made.hThread);
-  CloseHandle(made.hProcess);
-  return code == 0;
-#else
-  pid_t pid;
-  int err = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
-  if(err) {
-    fprintf(stderr, "jlo_tool: cannot run %s: %s\n", argv[0], strerror(err));
-    return 0;
-  }
-  int status;
-  while(waitpid(pid, &status, 0) < 0) {
-    if(errno != EINTR) {
-      fprintf(stderr, "jlo_tool: waiting for %s: %s\n", argv[0], strerror(errno));
-      return 0;
-    }
-  }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#endif
-}
-
-static int kind_of(const char* path) {
-#ifdef _WIN32
-  DWORD attrs = GetFileAttributesA(path);
-  if(attrs == INVALID_FILE_ATTRIBUTES) return 0;
-  if(attrs & FILE_ATTRIBUTE_REPARSE_POINT) return 'l';
-  return attrs & FILE_ATTRIBUTE_DIRECTORY ? 'd' : 'f';
-#else
-  struct stat st;
-  if(lstat(path, &st) != 0) return 0;
-  return S_ISLNK(st.st_mode) ? 'l' : S_ISDIR(st.st_mode) ? 'd' : 'f';
-#endif
-}
-
-static int walk(const char* path, int (*visit)(const char* path, int kind)) {
-  int kind = kind_of(path);
-  if(kind == 'd') {
-    DIR* d = opendir(path);
-    if(!d) return -1;
-    int r = 0;
-    struct dirent* e;
-    while(!r && (e = readdir(d))) {
-      if(strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-      char* child = path_of("%s/%s", path, e->d_name);
-      r = walk(child, visit);
-      free(child);
-    }
-    closedir(d);
-    if(r) return r;
-  }
-  return visit(path, kind);
-}
-
-static int remove_entry(const char* path, int kind) {
-#ifdef _WIN32
-  DWORD attrs = GetFileAttributesA(path);
-  SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
-  if(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
-    return RemoveDirectoryA(path) ? 0 : (errno = EACCES, -1);
-  return DeleteFileA(path) ? 0 : (errno = EACCES, -1);
-#else
-  return remove(path);
-#endif
-}
-
-static int remove_tree(const char* path) {
-  if(!kind_of(path)) return 1;
-  int ok = walk(path, remove_entry) == 0;
-  if(!ok) fprintf(stderr, "jlo_tool: cannot remove %s: %s\n", path, strerror(errno));
-  return ok;
-}
-
-static int make_temp_dir(char* template) {
-#ifdef _WIN32
-  static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
-  char* x = template + strlen(template) - 6;
-  uint64_t seed = GetTickCount64() * 1000003u + GetCurrentProcessId();
-  for(int tries = 0; tries < 100; tries++) {
-    uint64_t v = seed + (uint64_t)tries * 0x9E3779B97F4A7C15ull;
-    for(int i = 0; i < 6; i++, v /= 36) x[i] = digits[v % 36];
-    if(jello_mkdir(template) == 0) return 1;
-    if(errno != EEXIST) return 0;
-  }
-  errno = EEXIST;
-  return 0;
-#else
-  return mkdtemp(template) != NULL;
-#endif
-}
-
-static int make_dir(const char* path) {
-  if(jello_mkdir(path) == 0 || errno == EEXIST) return 1;
-  fprintf(stderr, "jlo_tool: cannot make %s: %s\n", path, strerror(errno));
-  return 0;
-}
 
 typedef enum dep_kind { DEP_ARCHIVE, DEP_PATH } dep_kind;
 
@@ -600,21 +55,6 @@ static void deps_free(deps* d) {
   d->items = NULL;
   d->count = 0;
 }
-
-static int alnum(char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-}
-
-static int valid_word(const char* word, const char* others) {
-  if(!alnum(*word)) return 0;
-  for(const char* c = word; *c; c++)
-    if(!alnum(*c) && !strchr(others, *c)) return 0;
-  return 1;
-}
-
-static int valid_name(const char* name) { return valid_word(name, "._-"); }
-
-static int valid_ref(const char* ref) { return valid_word(ref, "._+-"); }
 
 static int valid_repo(const char* repo) {
   const char* slash = strchr(repo, '/');
@@ -761,7 +201,7 @@ static int lock_read(const char* path, lock* l) {
     if(!source) source = p;
     const char *version = json_string_at(p, "version"), *url = json_string_at(source, "url");
     const char* sha = json_string_at(source, "sha256");
-    if(!version || !url || !sha) {
+    if(!version || !valid_ref(version) || !url || !sha) {
       ok = 0;
       break;
     }
@@ -770,7 +210,8 @@ static int lock_read(const char* path, lock* l) {
   }
   if(!ok)
     fprintf(stderr,
-            "jlo_tool: %s: not a jello.lock (a \"packages\" object of version, url and sha256)\n",
+            "jlo_tool: %s: not a jello.lock (a \"packages\" object of a version, a url and a "
+            "sha256 each)\n",
             path);
   json_free(j);
   return ok;
@@ -824,13 +265,113 @@ static char* unpacked_root(const char* tmp) {
   return found;
 }
 
-static int fetch(const dep* d, const char* packages, const char* dest, const char* pinned,
-                 locked* entry, json** manifest) {
-  char* zip = path_of("%s/.%s.zip", packages, d->name);
-  char* tmp = path_of("%s/.%s.XXXXXX", packages, d->name);
-  char* root = NULL;
+/** Returns the package store, `packages/` in JELLO_HOME, else in where the installer puts Jello by
+ * default (`~/.jello`, or `%LOCALAPPDATA%\jello` on Windows), or NULL, saying so, when neither is
+ * set. Each package is in it as `<name>/<version>/`. */
+static char* store_dir(void) {
+  const char* home = getenv("JELLO_HOME");
+  if(home && *home) return path_of("%s/packages", home);
+#ifdef _WIN32
+  home = getenv("LOCALAPPDATA");
+  if(home && *home) return path_of("%s/jello/packages", home);
+#else
+  home = getenv("HOME");
+  if(home && *home) return path_of("%s/.jello/packages", home);
+#endif
+  fputs("jlo_tool: set JELLO_HOME, the directory that holds the package store\n", stderr);
+  return NULL;
+}
+
+/** Where the store's copy of a package came from, as `<version>.json` beside it records: the
+ * archive `url` with SHA-256 `sha256`, or the directory `path` it was installed from. */
+typedef struct origin {
+  char *url, *sha256, *path;
+} origin;
+
+static void origin_free(origin* o) {
+  free(o->url);
+  free(o->sha256);
+  free(o->path);
+}
+
+// Reads the origin of the store's copy `stored`; a field it does not record is left NULL.
+static void origin_read(const char* stored, origin* o) {
+  char* path = path_of("%s.json", stored);
+  json* j = is_file(path) ? json_parse(path, 0) : NULL;
+  const char *url = json_string_at(j, "url"), *sha = json_string_at(j, "sha256");
+  const char* from = json_string_at(j, "path");
+  o->url = url ? xstrdup(url) : NULL;
+  o->sha256 = sha ? xstrdup(sha) : NULL;
+  o->path = from ? xstrdup(from) : NULL;
+  json_free(j);
+  free(path);
+}
+
+// Records origin `o` of the store's copy `stored`, each of its fields that is set.
+static int origin_write(const char* stored, const origin* o) {
+  const char* const keys[] = {"url", "sha256", "path"};
+  const char* const values[] = {o->url, o->sha256, o->path};
+  text t = {0};
+  text_puts(&t, "{");
+  for(size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+    if(!values[i]) continue;
+    if(t.len > 1) text_puts(&t, ", ");
+    json_quote(&t, keys[i]);
+    text_puts(&t, ": ");
+    json_quote(&t, values[i]);
+  }
+  text_puts(&t, "}\n");
+  char* path = path_of("%s.json", stored);
+  int ok = write_file(path, t.data, t.len);
+  free(path);
+  free(t.data);
+  return ok;
+}
+
+/** Returns a new directory in `dir`, a package's directory of the store, named after `kind`, for a
+ * copy to be made in before store_put publishes it; or NULL, saying why. */
+static char* store_temp(const char* dir, const char* kind) {
+  char* tmp = path_of("%s/.%s.XXXXXX", dir, kind);
+  if(make_temp_dir(tmp)) return tmp;
+  fprintf(stderr, "jlo_tool: cannot make %s: %s\n", tmp, strerror(errno));
+  free(tmp);
+  return NULL;
+}
+
+/** Returns where the store keeps the copy of version `version` of a package fetched from `url`,
+ * in `dir`, the package's directory of the store: `<version>+<hash of url>`, so that copies of one
+ * version from different archives, and a copy installed from a directory, as `<version>`, never
+ * replace one another. */
+static char* archive_copy(const char* dir, const char* version, const char* url) {
+  char hex[65];
+  sha256_hex((const unsigned char*)url, strlen(url), hex);
+  return path_of("%s/%s+%.12s", dir, version, hex);
+}
+
+/** Moves directory `from` to `dest` in the store, replacing any copy there, and records its origin
+ * `o` beside it, as `<dest>.json`; a copy whose record could not be written has none.
+ * @return whether it did, saying why when not */
+static int store_put(const char* dest, const char* from, const origin* o) {
+  char* record = path_of("%s.json", dest);
+  int ok = remove_tree(dest) && remove_tree(record);
+  free(record);
+  if(ok && rename(from, dest) != 0) {
+    fprintf(stderr, "jlo_tool: cannot move %s to %s: %s\n", from, dest, strerror(errno));
+    ok = 0;
+  }
+  return ok && origin_write(dest, o);
+}
+
+/** Fetches archive dependency `d` into `dir`, its directory of the package store, as archive_copy
+ * names it, which `*stored` is then set to, recording where it came from beside it; the archive
+ * must have SHA-256 `pinned` when that is not NULL. */
+static int fetch(const dep* d, const char* dir, const char* pinned, locked* entry, json** manifest,
+                 char** stored) {
+  char *tmp = NULL, *zip = NULL, *root = NULL;
+  const char* version = NULL;
   int ok = 0;
-  char* curl[] = {"curl", "-fsSL", "--retry", "2", "-o", zip, d->source, NULL};
+  char sha[65];
+  char* curl[] = {"curl", "-fsSL", "--retry", "2", "-o", NULL, d->source, NULL};
 #ifdef _WIN32
   char system_tar[MAX_PATH];
   UINT dir_len = GetSystemDirectoryA(system_tar, MAX_PATH);
@@ -839,28 +380,20 @@ static int fetch(const dep* d, const char* packages, const char* dest, const cha
     strcat(system_tar, "\\tar.exe");
     tar = system_tar;
   }
-  char* unzip[] = {tar, "-xf", zip, "-C", tmp, NULL};
+  char* unzip[] = {tar, "-xf", NULL, "-C", NULL, NULL};
 #else
-  char* unzip[] = {"unzip", "-q", zip, "-d", tmp, NULL};
+  char* unzip[] = {"unzip", "-q", NULL, "-d", NULL, NULL};
 #endif
-  size_t len;
-  char* data = NULL;
-  char sha[65];
-  if(!make_temp_dir(tmp)) {
-    fprintf(stderr, "jlo_tool: cannot make %s: %s\n", tmp, strerror(errno));
-    free(tmp);
-    tmp = NULL;
-    goto done;
-  }
-  if(!run(curl)) {
+  if(!(tmp = store_temp(dir, "fetch"))) goto done;
+  // The archive and where it unpacks are named after the new directory.
+  unzip[4] = tmp;
+  curl[5] = unzip[2] = zip = path_of("%s.zip", tmp);
+  // curl can report success without writing anything, as for a file:// URL with --retry.
+  if(!run(curl) || !is_file(zip)) {
     fprintf(stderr, "jlo_tool: cannot fetch %s for %s\n", d->source, d->name);
     goto done;
   }
-  if(!(data = read_file(zip, &len))) {
-    fprintf(stderr, "jlo_tool: cannot read %s: %s\n", zip, strerror(errno));
-    goto done;
-  }
-  sha256_hex((const unsigned char*)data, len, sha);
+  if(!file_sha256(zip, sha)) goto done;
   if(pinned && strcmp(sha, pinned) != 0) {
     fprintf(stderr, "jlo_tool: %s has SHA-256 %s, but jello.lock pins %s for %s\n", d->source, sha,
             pinned, d->name);
@@ -879,12 +412,19 @@ static int fetch(const dep* d, const char* packages, const char* dest, const cha
     goto done;
   }
   if(!package_is(root, d->source, d->name, d->version, manifest)) goto done;
-  if(!remove_tree(dest)) goto done;
-  if(rename(root, dest) != 0) {
-    fprintf(stderr, "jlo_tool: cannot move %s to %s: %s\n", root, dest, strerror(errno));
+  version = json_string_at(*manifest, "version");
+  if(!valid_ref(version)) {
+    fprintf(stderr, "jlo_tool: %s holds %s with a bad version \"%s\"\n", d->source, d->name,
+            version);
     goto done;
   }
-  *entry = locked_new(d->name, json_string_at(*manifest, "version"), d->source, sha);
+  *stored = archive_copy(dir, version, d->source);
+  if(!store_put(*stored, root, &(origin){.url = d->source, .sha256 = sha})) {
+    free(*stored);
+    *stored = NULL;
+    goto done;
+  }
+  *entry = locked_new(d->name, version, d->source, sha);
   fprintf(stderr, "fetched %s %s\n", d->name, entry->version);
   ok = 1;
 done:
@@ -893,8 +433,7 @@ done:
     *manifest = NULL;
   }
   if(tmp) remove_tree(tmp);
-  remove_tree(zip);
-  free(data);
+  if(zip) remove_tree(zip);
   free(root);
   free(tmp);
   free(zip);
@@ -973,33 +512,101 @@ static int make_link(const char* dest, const char* target, const char* link_text
 #endif
 }
 
+/** Makes `dest` a link to directory `target`, written as `link_text`, unless it is one already,
+ * replacing whatever was there.
+ * @return 1 when it makes the link, 0 when it was there already, or -1, saying why, on failure */
+static int link_dir(const char* dest, const char* target, const char* link_text) {
+  char now[PATH_MAX];
+#ifdef _WIN32
+  char want[PATH_MAX];
+  int same = read_link(dest, now, sizeof now) && jello_real_path(target, want, sizeof want) &&
+             _stricmp(now, want) == 0;
+#else
+  int same = read_link(dest, now, sizeof now) && strcmp(now, link_text) == 0;
+#endif
+  if(same) return 0;
+  if(!remove_tree(dest)) return -1;
+  if(make_link(dest, target, link_text) != 0) {
+    fprintf(stderr, "jlo_tool: cannot link %s: %s\n", dest, strerror(errno));
+    return -1;
+  }
+  return 1;
+}
+
 static int link_path(const dep* d, const char* root, const char* dest, json** manifest,
                      int* changed) {
   int absolute = jello_path_root_len(d->source) > 0;
   char* target = absolute ? xstrdup(d->source) : path_of("%s/%s", root, d->source);
   char* link = absolute ? xstrdup(d->source) : path_of("../%s", d->source);
-  int ok = package_is(target, d->source, d->name, NULL, manifest);
-  char now[PATH_MAX];
-#ifdef _WIN32
-  char want[PATH_MAX];
-  int same = ok && read_link(dest, now, sizeof now) && jello_real_path(target, want, sizeof want) &&
-             _stricmp(now, want) == 0;
-#else
-  int same = ok && read_link(dest, now, sizeof now) && strcmp(now, link) == 0;
-#endif
-  if(ok && !same) {
-    ok = remove_tree(dest);
-    if(ok && make_link(dest, target, link) != 0) {
-      fprintf(stderr, "jlo_tool: cannot link %s: %s\n", dest, strerror(errno));
-      ok = 0;
-    }
-    if(ok) {
-      fprintf(stderr, "linked %s to %s\n", d->name, d->source);
-      *changed = 1;
-    }
+  int made =
+      package_is(target, d->source, d->name, NULL, manifest) ? link_dir(dest, target, link) : -1;
+  int ok = made >= 0;
+  if(made > 0) {
+    fprintf(stderr, "linked %s to %s\n", d->name, d->source);
+    *changed = 1;
   }
   free(target);
   free(link);
+  return ok;
+}
+
+/** Links `dest` to the package store's copy of archive dependency `d`, and adds its lock entry
+ * to `now`. A version that `pin` pins is the archive it pins, fetched from `d`'s URL with its
+ * SHA-256; a version nothing pins is the copy installed from a directory, if any, which has no
+ * archive to pin, and else the archive. The store's copy of the archive is used as it is when it
+ * matches; otherwise `d` is fetched into the store first. */
+static int from_store(const dep* d, const char* store, const locked* pin, const char* dest,
+                      json** manifest, lock* now, int* changed) {
+  const char* version = d->version ? d->version : pin ? pin->version : NULL;
+  char* dir = path_of("%s/%s", store, d->name);
+  char* installed = version ? path_of("%s/%s", dir, version) : NULL;
+  char* stored = NULL;
+  origin local = {0}, o = {0};
+  locked entry = {0};
+  int ok = 0, reused = 0;
+  if(installed && package_is(installed, NULL, d->name, version, NULL))
+    origin_read(installed, &local);
+  if(local.path && !pin) {
+    fprintf(stderr, "using %s %s installed from %s\n", d->name, version, local.path);
+    stored = installed;
+    installed = NULL;
+    ok = package_is(stored, NULL, d->name, version, manifest);
+  } else {
+    if(local.path)
+      fprintf(stderr, "jello.lock pins %s %s, so the copy installed from %s is not used\n", d->name,
+              version, local.path);
+    stored = version ? archive_copy(dir, version, d->source) : NULL;
+    if(stored && package_is(stored, NULL, d->name, version, manifest)) origin_read(stored, &o);
+    if(o.url && o.sha256 && strcmp(o.url, d->source) == 0 &&
+       (!pin || strcmp(pin->sha256, o.sha256) == 0)) {
+      entry = locked_new(d->name, version, d->source, o.sha256);
+      ok = reused = 1;
+    } else {
+      json_free(*manifest);
+      *manifest = NULL;
+      free(stored);
+      stored = NULL;
+      ok = make_path(dir) && fetch(d, dir, pin ? pin->sha256 : NULL, &entry, manifest, &stored);
+      *changed |= ok;
+    }
+  }
+  int made = ok ? link_dir(dest, stored, stored) : -1;
+  ok = made >= 0;
+  if(made > 0) {
+    if(reused) fprintf(stderr, "linked %s %s\n", d->name, version);
+    *changed = 1;
+  }
+  if(ok && entry.name) {
+    now->items = xrealloc(now->items, (now->count + 1) * sizeof *now->items);
+    now->items[now->count++] = entry;
+  } else if(entry.name) {
+    locked_free(&entry);
+  }
+  origin_free(&local);
+  origin_free(&o);
+  free(installed);
+  free(stored);
+  free(dir);
   return ok;
 }
 
@@ -1029,6 +636,7 @@ static int get_deps(const char* root) {
   char* manifest_path = path_of("%s/jello.json", root);
   char* lock_path = path_of("%s/jello.lock", root);
   char* packages = path_of("%s/packages", root);
+  char* store = NULL;
   json* manifest = NULL;
   lock old = {0}, now = {0};
   deps queue = {0};
@@ -1066,18 +674,8 @@ static int get_deps(const char* root) {
     } else {
       locked* pin = lock_find(&old, d->name);
       if(pin && strcmp(pin->url, d->source) != 0) pin = NULL;
-      locked entry;
-      if(pin && package_is(dest, NULL, d->name, pin->version, &pm)) {
-        entry = locked_new(pin->name, pin->version, pin->url, pin->sha256);
-        got = 1;
-      } else {
-        got = fetch(d, packages, dest, pin ? pin->sha256 : NULL, &entry, &pm);
-        changed |= got;
-      }
-      if(got) {
-        now.items = xrealloc(now.items, (now.count + 1) * sizeof *now.items);
-        now.items[now.count++] = entry;
-      }
+      got =
+          (store || (store = store_dir())) && from_store(d, store, pin, dest, &pm, &now, &changed);
     }
     char* where = path_of("%s/jello.json", dest);
     got = got && manifest_deps(pm, where, d->name, 0, &queue);
@@ -1108,6 +706,49 @@ done:
   free(manifest_path);
   free(lock_path);
   free(packages);
+  free(store);
+  return ok ? 0 : 1;
+}
+
+/** Installs the package in directory `from` into the package store as its name and version,
+ * replacing any copy there, so that projects that ask for that version use it; what tools make in
+ * a project, `build`, `packages`, `tmp` and `log`, is left out. */
+static int install_package(const char* from) {
+  static const char* const made[] = {"build", "packages", "tmp", "log", NULL};
+  char* manifest_path = path_of("%s/jello.json", from);
+  json* manifest = NULL;
+  char *store = NULL, *dir = NULL, *tmp = NULL, *dest = NULL;
+  char real[PATH_MAX];
+  int ok = 0;
+  if(!is_file(manifest_path)) {
+    fprintf(stderr, "jlo_tool: %s is not a package: it has no jello.json\n", from);
+    goto done;
+  }
+  const char *name, *version;
+  if(!(manifest = json_read(manifest_path)) ||
+     !package_identity(manifest, manifest_path, &name, &version))
+    goto done;
+  if(!jello_real_path(from, real, sizeof real)) {
+    fprintf(stderr, "jlo_tool: %s: %s\n", from, strerror(errno ? errno : ENOENT));
+    goto done;
+  }
+  if(!(store = store_dir())) goto done;
+  dir = path_of("%s/%s", store, name);
+  if(!make_path(dir)) goto done;
+  dest = path_of("%s/%s", dir, version);
+  if(!(tmp = store_temp(dir, "install")) || !copy_tree(from, tmp, made) ||
+     !store_put(dest, tmp, &(origin){.path = real}))
+    goto done;
+  fprintf(stderr, "installed %s %s from %s\n", name, version, real);
+  ok = 1;
+done:
+  if(tmp && !ok) remove_tree(tmp);
+  json_free(manifest);
+  free(manifest_path);
+  free(store);
+  free(dir);
+  free(tmp);
+  free(dest);
   return ok ? 0 : 1;
 }
 
@@ -1168,6 +809,14 @@ int jlo_get_deps_main(int argc, char** argv) {
     return 2;
   }
   return get_deps(argc ? argv[0] : ".");
+}
+
+int jlo_install_package_main(int argc, char** argv) {
+  if(argc > 1 || (argc == 1 && argv[0][0] == '-')) {
+    fputs("usage: jlo_tool install-package [DIR]\n", stderr);
+    return 2;
+  }
+  return install_package(argc ? argv[0] : ".");
 }
 
 int jlo_init_main(int argc, char** argv) {

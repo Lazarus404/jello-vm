@@ -22,6 +22,7 @@ struct jello_jdll_handle {
 #define JELLO_JDLL_SONAME_FMT "%s.jdll"
 
 static char* g_search;
+static int g_sealed, g_sealed_own;
 static _Thread_local char g_jdll_err[4608];
 
 int jello_directory_of(const char* path, char* dir) {
@@ -45,6 +46,11 @@ int jello_jdll_search_beside(const char* program, const char* dirs) {
   free(g_search);
   g_search = n > 0 ? strdup(search) : NULL;
   return 1;
+}
+
+void jello_jdll_seal(int own) {
+  g_sealed = 1;
+  g_sealed_own = own;
 }
 
 const char* jello_jdll_last_error(void) { return g_jdll_err; }
@@ -95,18 +101,32 @@ static int found_in_each(search* s, const char* dirs) {
   return 0;
 }
 
-static int find(search* s) {
-  if(found_in_each(s, g_search) || found_in(s, ".", 1) ||
-     found_in_each(s, getenv("JELLO_JDLL_PATH")))
-    return 1;
-  char self[PATH_MAX], dir[PATH_MAX], lib[PATH_MAX];
+// Whether the library is in `lib/` of directory `dir`.
+static int found_in_lib(search* s, const char* dir) {
+  char lib[PATH_MAX];
+  return snprintf(lib, sizeof lib, "%s/lib", dir) < (int)sizeof lib &&
+         found_in(s, lib, strlen(lib));
+}
+
+// Whether the library is beside the running executable, or in `../lib` from it.
+static int found_beside_self(search* s) {
+  char self[PATH_MAX], dir[PATH_MAX];
   if(!jello_executable_path(self) || !jello_directory_of(self, dir)) return 0;
   if(found_in(s, dir, strlen(dir))) return 1;
   char* slash = (char*)jello_last_slash(dir);
   if(!slash || slash == dir) return 0;
   *slash = '\0';
-  return snprintf(lib, sizeof lib, "%s/lib", dir) < (int)sizeof lib &&
-         found_in(s, lib, strlen(lib));
+  return found_in_lib(s, dir);
+}
+
+static int find(search* s) {
+  if(found_in_each(s, g_search)) return 1;
+  /* A sealed search looks only where it was told to, and, making a sealed image, in the VM's own
+   * libraries. Last, an installation's, which a boot image away from it would not find. */
+  if(g_sealed) return g_sealed_own && found_beside_self(s);
+  const char* root = getenv("JELLO_ROOT");
+  return found_in(s, ".", 1) || found_in_each(s, getenv("JELLO_JDLL_PATH")) ||
+         found_beside_self(s) || (root && *root && found_in_lib(s, root));
 }
 
 jello_jdll_handle* jello_jdll_load(const char* library_name) {

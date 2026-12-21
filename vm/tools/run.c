@@ -44,6 +44,10 @@ int jello_host_run(const jello_host_options* options, const char* name, const ui
     fprintf(stderr, "%s: %s: %s (offset %zu)\n", tool, name, loaded.msg, loaded.offset);
     return 1;
   }
+  if(options->load_only) {
+    jello_bc_free(m);
+    return 0;
+  }
   jello_vm* vm = jello_vm_create();
   if(!vm) {
     fprintf(stderr, "%s: out of memory\n", tool);

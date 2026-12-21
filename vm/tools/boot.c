@@ -29,18 +29,21 @@ static void put_u64(uint8_t* p, uint64_t v) {
   for(unsigned i = 0; i < 8u; i++) p[i] = (uint8_t)(v >> (8u * i));
 }
 
+// The kind of boot image `f` is, from its footer, with where its module is.
 static int footer(FILE* f, uint64_t* offset, uint64_t* size) {
   off_t end = fseeko(f, 0, SEEK_END) == 0 ? ftello(f) : -1;
   uint8_t bytes[JELLO_BOOT_FOOTER_SIZE];
   if(end < (off_t)JELLO_BOOT_FOOTER_SIZE ||
      fseeko(f, end - (off_t)JELLO_BOOT_FOOTER_SIZE, SEEK_SET) != 0 ||
-     fread(bytes, 1, sizeof bytes, f) != sizeof bytes ||
-     memcmp(bytes + 16, JELLO_BOOT_MAGIC, 8) != 0)
-    return 0;
+     fread(bytes, 1, sizeof bytes, f) != sizeof bytes)
+    return JELLO_BOOT_NONE;
+  int kind = memcmp(bytes + 16, JELLO_BOOT_MAGIC, 8) == 0          ? JELLO_BOOT_OPEN
+             : memcmp(bytes + 16, JELLO_BOOT_SEALED_MAGIC, 8) == 0 ? JELLO_BOOT_SEALED
+                                                                   : JELLO_BOOT_NONE;
   *size = get_u64(bytes);
   *offset = get_u64(bytes + 8);
   uint64_t limit = (uint64_t)end - JELLO_BOOT_FOOTER_SIZE;
-  return *size > 0 && *offset <= limit && *size <= limit - *offset;
+  return *size > 0 && *offset <= limit && *size <= limit - *offset ? kind : JELLO_BOOT_NONE;
 }
 
 int jello_boot_probe(const char* path, uint8_t** data, size_t* size) {
@@ -49,7 +52,8 @@ int jello_boot_probe(const char* path, uint8_t** data, size_t* size) {
   FILE* f = fopen(path, "rb");
   if(!f) return 0;
   uint64_t offset = 0, length = 0;
-  int found = footer(f, &offset, &length) && length <= SIZE_MAX &&
+  int kind = footer(f, &offset, &length);
+  int found = kind != JELLO_BOOT_NONE && length <= SIZE_MAX &&
               fseeko(f, (off_t)offset, SEEK_SET) == 0 &&
               (*data = (uint8_t*)malloc((size_t)length)) != NULL &&
               fread(*data, 1, (size_t)length, f) == (size_t)length;
@@ -57,10 +61,10 @@ int jello_boot_probe(const char* path, uint8_t** data, size_t* size) {
   if(!found) {
     free(*data);
     *data = NULL;
-    return 0;
+    return JELLO_BOOT_NONE;
   }
   *size = (size_t)length;
-  return 1;
+  return kind;
 }
 
 static int copy(FILE* in, FILE* out) {
@@ -107,8 +111,8 @@ static int finish(FILE* made, const char* temp, int written, const char* out, mo
   return -1;
 }
 
-int jello_boot_create(const char* vm, const uint8_t* module, size_t size, const char* out,
-                      char* error, size_t error_size) {
+int jello_boot_create(const char* vm, const uint8_t* module, size_t size, int sealed,
+                      const char* out, char* error, size_t error_size) {
   FILE* base = fopen(vm, "rb");
   if(!base) return fail(error, error_size, "cannot read %s: %s", vm, strerror(errno));
   char temp[PATH_MAX];
@@ -120,7 +124,7 @@ int jello_boot_create(const char* vm, const uint8_t* module, size_t size, const 
     uint8_t bytes[JELLO_BOOT_FOOTER_SIZE];
     put_u64(bytes, size);
     put_u64(bytes + 8, (uint64_t)offset);
-    memcpy(bytes + 16, JELLO_BOOT_MAGIC, 8);
+    memcpy(bytes + 16, sealed ? JELLO_BOOT_SEALED_MAGIC : JELLO_BOOT_MAGIC, 8);
     written = written && offset > 0 && fwrite(module, 1, size, made) == size &&
               fwrite(bytes, 1, sizeof bytes, made) == sizeof bytes;
     status = finish(made, temp, written, out, 0755, error, error_size);

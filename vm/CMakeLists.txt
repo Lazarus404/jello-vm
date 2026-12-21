@@ -127,7 +127,8 @@ endif()
 install(FILES src/include/jello.h DESTINATION include)
 install(FILES src/include/jello/jdll.h DESTINATION include/jello)
 
-add_library(jello_host STATIC tools/host.c tools/run.c tools/boot.c tools/deps.c)
+add_library(jello_host STATIC tools/host.c tools/run.c tools/boot.c tools/deps.c tools/project.c
+                              tools/release.c)
 target_include_directories(jello_host PUBLIC tools "${JELLO_GENERATED_DIR}")
 target_compile_definitions(jello_host PUBLIC JELLO_JDLL_HOST)
 target_link_libraries(jello_host PUBLIC jello_vm)

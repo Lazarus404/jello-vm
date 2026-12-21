@@ -4,8 +4,9 @@
 /** @file
  * jlo_tool, the `.jlo` workbench; `asm` writes a module from its text form, `disasm` prints a
  * loaded module in that form, `run` runs one (also as a benchmark), `dumpir` prints the JIT's IR,
- * and `init` and `get-deps` manage a project (deps.c). It reads modules only through
- * jello_bc_read and uses the VM's internal headers. */
+ * `init`, `get-deps` and `install-package` manage a project and its packages (deps.c), and
+ * `release` makes a project's release (release.c). It
+ * reads modules only through jello_bc_read and uses the VM's internal headers. */
 
 #include <jello/internal.h>
 #include "deps.h"
@@ -2173,6 +2174,10 @@ static void usage(const char* prog) {
   fprintf(stderr, "       %s dumpir <in.jlo> [--func N]\n", prog);
   fprintf(stderr, "       %s init [DIR] [--name NAME]\n", prog);
   fprintf(stderr, "       %s get-deps [DIR]\n", prog);
+  fprintf(stderr, "       %s install-package [DIR]\n", prog);
+  fprintf(stderr,
+          "       %s release ROOT MODULE [--jdll-path DIRS] [--package DIR]... [--out DIR]\n",
+          prog);
 }
 
 static int cmd_asm(const char* in_path, const char* out_path) {
@@ -2231,9 +2236,11 @@ int main(int argc, char** argv) {
     usage(argv[0]);
     return 1;
   }
-  // The project commands take their own arguments (deps.c).
+  // The project commands take their own arguments (deps.c, release.c).
   if(strcmp(argv[1], "init") == 0) return jlo_init_main(argc - 2, argv + 2);
   if(strcmp(argv[1], "get-deps") == 0) return jlo_get_deps_main(argc - 2, argv + 2);
+  if(strcmp(argv[1], "install-package") == 0) return jlo_install_package_main(argc - 2, argv + 2);
+  if(strcmp(argv[1], "release") == 0) return jlo_release_main(argc - 2, argv + 2);
 
   const char* subcmd = argv[1];
   const char* in_path = NULL;

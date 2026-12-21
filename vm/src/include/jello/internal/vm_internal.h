@@ -820,6 +820,9 @@ typedef struct jello_jdll_handle jello_jdll_handle;
 int jello_executable_path(char* out);
 int jello_directory_of(const char* path, char* dir);
 int jello_jdll_search_beside(const char* program, const char* dirs);
+/** Limits the search to the directories jello_jdll_search_beside set and, when `own`, the running
+ * VM's own libraries: a sealed boot image's search, and, with `own`, that of the VM making one. */
+void jello_jdll_seal(int own);
 jello_jdll_handle* jello_jdll_load(const char* library_name);
 const char* jello_jdll_last_error(void);
 void* jello_jdll_symbol(const jello_jdll_handle* h, const char* name);
